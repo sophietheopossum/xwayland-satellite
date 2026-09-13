@@ -335,9 +335,9 @@ impl SurfaceEvents {
 
                 debug!("{} entered {}", surface.id(), output.id());
 
-                // An animation can briefly overlap another output. Record the
-                // overlap without moving the X11 window off its current anchor.
-                if let Some(mut entered) = data.get::<&mut EnteredOutputs>() {
+                // SurfaceBundle already provides EnteredOutputs. Track overlaps
+                // without moving the X11 anchor until its output actually leaves.
+                if let Ok(mut entered) = state.world.get::<&mut EnteredOutputs>(target) {
                     entered.outputs.retain(|&e| e != output_entity);
                     entered.outputs.push(output_entity);
                     if let Some(scale) = entered.pending_scale.take()
