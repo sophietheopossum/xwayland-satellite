@@ -118,6 +118,7 @@ struct WindowAttributes {
     decorations: Option<Decorations>,
     transient_for: Option<x::Window>,
     fullscreen: bool,
+    initial_maximized: bool,
 }
 
 impl WindowAttributes {
@@ -1486,6 +1487,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                 self.last_hovered.take();
             }
             win.mapped = false;
+            win.attrs.initial_maximized = false;
         }
 
         if let Ok(mut role) = self.world.remove_one::<SurfaceRole>(entity.unwrap()) {
@@ -1542,15 +1544,25 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
     pub fn set_maximized(&mut self, window: x::Window, state: super::xstate::SetState) {
         use crate::xstate::SetState;
-        self.with_toplevel(window, "set maximized on", |toplevel| match state {
-            SetState::Add => toplevel.toplevel.set_maximized(),
-            SetState::Remove => toplevel.toplevel.unset_maximized(),
-            SetState::Toggle => {
-                if toplevel.maximized {
-                    toplevel.toplevel.unset_maximized()
-                } else {
-                    toplevel.toplevel.set_maximized()
-                }
+        let requested = |current: bool| match state {
+            SetState::Add => true,
+            SetState::Remove => false,
+            SetState::Toggle => !current,
+        };
+        // X11 can request maximization before the Wayland surface has a role.
+        if let Some(&id) = self.windows.get(&window)
+            && let Ok(data) = self.world.entity(id)
+            && !data.has::<SurfaceRole>()
+            && let Some(mut win) = data.get::<&mut WindowData>()
+        {
+            win.attrs.initial_maximized = requested(win.attrs.initial_maximized);
+            return;
+        }
+        self.with_toplevel(window, "set maximized on", |toplevel| {
+            if requested(toplevel.maximized) {
+                toplevel.toplevel.set_maximized()
+            } else {
+                toplevel.toplevel.unset_maximized()
             }
         });
     }
@@ -1909,8 +1921,11 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             toplevel.set_title(title.name().to_string());
         }
 
+        let maximized = window.attrs.initial_maximized && !fullscreen;
         if fullscreen {
             toplevel.set_fullscreen(None);
+        } else if maximized {
+            toplevel.set_maximized();
         }
 
         let wl_decoration = self.decoration_manager.as_ref().map(|decoration_manager| {
@@ -1989,7 +2004,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             },
             toplevel,
             fullscreen: false,
-            maximized: false,
+            maximized,
             constrained_size: None,
             decoration: DecorationsData {
                 wl: wl_decoration,

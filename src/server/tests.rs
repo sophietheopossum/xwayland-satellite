@@ -1509,6 +1509,42 @@ fn maximized() {
 }
 
 #[test]
+fn maximized_pre_mapping() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+
+    let data = WindowData {
+        mapped: true,
+        dims: WindowDims {
+            width: 50,
+            height: 50,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    f.new_window(win, false, data);
+    f.satellite.set_maximized(win, SetState::Add);
+    assert!(!f.connection().window(win).maximized);
+
+    let (buffer, surface) = comp.create_surface();
+    f.map_window(&comp, win, &surface.obj, &buffer);
+    f.run();
+    f.run();
+
+    let id = f.check_new_surface();
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        data.toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized)
+    );
+
+    // testwl grants the request in its first configure. X11 must see that
+    // grant even though the toplevel already records the requested state.
+    assert!(f.connection().window(win).maximized);
+}
+
+#[test]
 fn minimized() {
     let (mut f, comp) = TestFixture::new_with_compositor();
     let win = Window::new(1);
