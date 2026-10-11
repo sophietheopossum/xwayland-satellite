@@ -2326,9 +2326,7 @@ fn xsettings_fractional_scale() {
     fractional.preferred_scale(180); // 1.5 scale
     f.testwl.move_surface_to_output(surface, &output);
 
-    f.testwl.dispatch();
-    let reply = connection.await_property_notify();
-    assert_eq!(reply.atom(), connection.atoms.xsettings_setting);
+    f.wait_and_dispatch();
     let settings = connection.get_xsettings();
 
     assert_eq!(
@@ -2344,9 +2342,7 @@ fn xsettings_fractional_scale() {
     let data = f.testwl.get_surface_data(surface).unwrap();
     let fractional = data.fractional.as_ref().unwrap();
     fractional.preferred_scale(300); // 2.5 scale
-    f.testwl.dispatch();
-    let reply = connection.await_property_notify();
-    assert_eq!(reply.atom(), connection.atoms.xsettings_setting);
+    f.wait_and_dispatch();
 
     let settings = connection.get_xsettings();
     assert_eq!(
