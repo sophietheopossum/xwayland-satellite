@@ -2835,7 +2835,7 @@ fn transient_for_toplevel() {
         },
     );
 
-    f.satellite.set_transient_for(sub_toplevel, toplevel);
+    f.satellite.set_transient_for(sub_toplevel, Some(toplevel));
     f.map_window(&comp, sub_toplevel, &surface.obj, &buffer);
     f.run();
     let id = f.check_new_surface();
@@ -3409,3 +3409,44 @@ fn decorations_max_height_int_max() {
 /// See Pointer::handle_event for an explanation.
 #[test]
 fn popup_pointer_motion_workaround() {}
+
+#[test]
+fn popup_group_fallback_is_unambiguous_and_keeps_explicit_priority() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    let group = Window::new(99);
+    let a = Window::new(1);
+    let b = Window::new(2);
+    for window in [a, b] {
+        f.create_toplevel(&comp, window);
+        let entity = f.satellite.windows[&window];
+        f.satellite
+            .world
+            .get::<&mut super::WindowData>(entity)
+            .unwrap()
+            .attrs
+            .group = Some(group);
+    }
+    let other = Window::new(3);
+    let (_, other_id) = f.create_toplevel(&comp, other);
+    f.testwl.move_pointer_to(other_id, 1.0, 1.0);
+    f.run();
+    let popup = Window::new(4);
+    f.new_window(popup, true, WindowData::default());
+    let entity = f.satellite.windows[&popup];
+    f.satellite
+        .world
+        .get::<&mut super::WindowData>(entity)
+        .unwrap()
+        .attrs
+        .group = Some(group);
+    assert_eq!(f.satellite.popup_parent(popup, None), None);
+    assert_eq!(f.satellite.popup_parent(popup, Some(a)), Some(a));
+    f.satellite.unmap_window(b);
+    f.run();
+    assert_eq!(f.satellite.popup_parent(popup, None), Some(a));
+    assert_eq!(f.satellite.popup_parent(popup, Some(other)), Some(other));
+    f.satellite.unmap_window(a);
+    f.run();
+    assert_eq!(f.satellite.popup_parent(popup, None), None);
+}
