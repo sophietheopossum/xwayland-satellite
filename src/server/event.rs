@@ -221,6 +221,7 @@ impl SurfaceEvents {
                             x: dimensions.x - state.global_output_offset.x.value,
                             y: dimensions.y - state.global_output_offset.y.value,
                         },
+                        data.get::<&SurfaceRole>().as_deref(),
                         connection,
                     );
                     if state.last_focused_toplevel == Some(*window) {
@@ -295,53 +296,59 @@ impl SurfaceEvents {
                 &SurfaceScaleFactor,
                 &x::Window,
                 &mut WindowData,
-                &SurfaceRole,
+                &mut SurfaceRole,
             )>();
             let (scale_factor, window, window_data, role) = query.get().unwrap();
 
-            let window = *window;
-            let x = (pending.x.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.x;
-            let y = (pending.y.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.y;
-            let width = match pending.width {
-                0 => window_data.attrs.dims.width,
-                w => 1.max((w as f64 * scale_factor.0) as u16),
-            };
-            let height = if pending.height > 0 {
-                let mut logical_height = pending.height;
-                if let SurfaceRole::Toplevel(Some(toplevel)) = role
-                    && let Some(d) = &toplevel.decoration.satellite
-                {
-                    let surface_width = (width as f64 / scale_factor.0).ceil() as i32;
-                    if d.will_draw_decorations(surface_width) {
-                        logical_height = (logical_height
-                            - DecorationsDataSatellite::TITLEBAR_HEIGHT)
-                            .max(DecorationsDataSatellite::TITLEBAR_HEIGHT);
-                    }
-                }
-                1.max((logical_height as f64 * scale_factor.0) as u16)
+            if let SurfaceRole::Popup(Some(popup)) = role {
+                // Only slides are enabled. Keep the X11 pixel size and resolve the
+                // offset after all output and parent changes from this dispatch.
+                popup.position.configured = Some((pending.x, pending.y));
             } else {
-                window_data.attrs.dims.height
-            };
+                let window = *window;
+                let x =
+                    (pending.x.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.x;
+                let y =
+                    (pending.y.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.y;
+                let width = match pending.width {
+                    0 => window_data.attrs.dims.width,
+                    w => 1.max((w as f64 * scale_factor.0) as u16),
+                };
+                let height = if pending.height > 0 {
+                    let mut logical_height = pending.height;
+                    if let SurfaceRole::Toplevel(Some(toplevel)) = role
+                        && let Some(d) = &toplevel.decoration.satellite
+                    {
+                        let surface_width = (width as f64 / scale_factor.0).ceil() as i32;
+                        if d.will_draw_decorations(surface_width) {
+                            logical_height = (logical_height
+                                - DecorationsDataSatellite::TITLEBAR_HEIGHT)
+                                .max(DecorationsDataSatellite::TITLEBAR_HEIGHT);
+                        }
+                    }
+                    1.max((logical_height as f64 * scale_factor.0) as u16)
+                } else {
+                    window_data.attrs.dims.height
+                };
 
-            debug!(
-                "configuring {} ({window:?}): {x}x{y}, {width}x{height}",
-                data.get::<&WlSurface>().unwrap().id(),
-            );
+                debug!(
+                    "configuring {} ({window:?}): {x}x{y}, {width}x{height}",
+                    data.get::<&WlSurface>().unwrap().id(),
+                );
 
-            window_data.attrs.dims = WindowDims {
-                x: x as i16,
-                y: y as i16,
-                width,
-                height,
-            };
-            let pending = PendingSurfaceState {
-                x,
-                y,
-                width: width as _,
-                height: height as _,
-            };
+                window_data.attrs.dims = WindowDims {
+                    x: x as i16,
+                    y: y as i16,
+                    width,
+                    height,
+                };
+            }
+
             drop(query);
-            state.world.insert_one(target, pending).unwrap();
+            state
+                .world
+                .insert_one(target, PendingWindowConfigure)
+                .unwrap();
             update_surface_viewport(&state.world, state.world.query_one(target).unwrap());
         }
 
@@ -1147,11 +1154,11 @@ fn update_window_output_offsets(
     let Ok(dimensions) = world.get::<&OutputDimensions>(output) else {
         return;
     };
-    let mut query = world.query::<(&x::Window, &mut WindowData, &OnOutput)>();
+    let mut query = world.query::<(&x::Window, &mut WindowData, &OnOutput, Option<&SurfaceRole>)>();
 
-    for (_, (window, data, _)) in query
+    for (_, (window, data, _, role)) in query
         .into_iter()
-        .filter(|(_, (_, _, on_output))| on_output.0 == output)
+        .filter(|(_, (_, _, on_output, _))| on_output.0 == output)
     {
         data.update_output_offset(
             *window,
@@ -1159,6 +1166,7 @@ fn update_window_output_offsets(
                 x: dimensions.x - global_output_offset.x.value,
                 y: dimensions.y - global_output_offset.y.value,
             },
+            role,
             connection,
         );
     }
