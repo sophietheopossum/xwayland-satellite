@@ -1803,7 +1803,7 @@ impl Dispatch<ExtDataControlOfferV1, Vec<PasteData>> for State {
                     .position(|data| data.mime_type == mime_type)
                     .unwrap_or_else(|| panic!("Invalid mime type: {mime_type}"));
 
-                TransferFd::from(fd).write_all(&data[pos].data).unwrap();
+                PipeWriter::from(fd).write_all(&data[pos].data).unwrap();
             }
             ext_data_control_offer_v1::Request::Destroy => {}
             other => todo!("unhandled request: {other:?}"),
