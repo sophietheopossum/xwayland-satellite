@@ -1,3 +1,4 @@
+pub mod cli;
 mod server;
 pub mod xstate;
 
