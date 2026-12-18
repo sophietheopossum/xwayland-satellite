@@ -343,6 +343,30 @@ impl Fixture {
         self.wait_and_dispatch();
         self.testwl.finalize_output(x, y)
     }
+
+    fn set_fractional_output_scale(&mut self, output: &wl_output::WlOutput, scale: f64) {
+        let physical = (1000.0 * scale) as i32;
+        output.mode(wl_output::Mode::Current, physical, physical, 60000);
+        output.scale(scale.ceil() as i32);
+        self.testwl
+            .get_xdg_output(output)
+            .unwrap()
+            .logical_size(1000, 1000);
+        output.done();
+        self.dispatch_until_quiet();
+    }
+
+    fn dispatch_until_quiet(&mut self) {
+        // An output-only DPI update can finish through X11 properties without
+        // producing another Wayland request while no surfaces are mapped.
+        self.testwl.dispatch();
+        let mut fds = [self.pollfd.clone()];
+        let timeout = timespec_from_millis(50);
+        while poll(&mut fds, Some(&timeout)).unwrap() > 0 {
+            self.testwl.dispatch();
+            self.pollfd.clear_revents();
+        }
+    }
 }
 
 xcb::atoms_struct! {
@@ -2311,8 +2335,12 @@ fn xsettings_fractional_scale() {
     let reply = connection.await_property_notify();
     assert_eq!(reply.atom(), connection.atoms.xsettings_setting);
 
+    // Output DPI must reach XSETTINGS before any surface enters the monitor.
+    f.set_fractional_output_scale(&output, 1.5);
+    assert_eq!(connection.get_xsettings().data["Xft/DPI"].value, 144 * 1024);
+
     let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
-    let surface = f.map_as_toplevel(&mut connection, window);
+    let surface = f.map_as_toplevel_with_scale(&mut connection, window, 1.5);
 
     let data = f
         .testwl
@@ -2326,9 +2354,7 @@ fn xsettings_fractional_scale() {
     fractional.preferred_scale(180); // 1.5 scale
     f.testwl.move_surface_to_output(surface, &output);
 
-    f.testwl.dispatch();
-    let reply = connection.await_property_notify();
-    assert_eq!(reply.atom(), connection.atoms.xsettings_setting);
+    f.wait_and_dispatch();
     let settings = connection.get_xsettings();
 
     assert_eq!(
@@ -2344,9 +2370,15 @@ fn xsettings_fractional_scale() {
     let data = f.testwl.get_surface_data(surface).unwrap();
     let fractional = data.fractional.as_ref().unwrap();
     fractional.preferred_scale(300); // 2.5 scale
-    f.testwl.dispatch();
-    let reply = connection.await_property_notify();
-    assert_eq!(reply.atom(), connection.atoms.xsettings_setting);
+    f.wait_and_dispatch();
+
+    // Surface preferences size the viewport, not the global X11 settings.
+    let settings = connection.get_xsettings();
+    assert_eq!(settings.data["Xft/DPI"].value, 144 * 1024);
+    assert_eq!(settings.data["Gdk/WindowScalingFactor"].value, 1);
+    assert_eq!(settings.data["Gdk/UnscaledDPI"].value, 144 * 1024);
+
+    f.set_fractional_output_scale(&output, 2.5);
 
     let settings = connection.get_xsettings();
     assert_eq!(
@@ -2377,8 +2409,15 @@ fn resource_manager_scale() {
         b"Xcursor.theme:\tAdwaita\nXft.dpi:\t96\n",
     );
 
+    // Preserve unrelated resources while updating DPI without a mapped window.
+    f.set_fractional_output_scale(&output, 1.5);
+    assert_eq!(
+        connection.get_resource_manager(),
+        b"Xcursor.theme:\tAdwaita\nXft.dpi:\t144\n"
+    );
+
     let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
-    let surface = f.map_as_toplevel(&mut connection, window);
+    let surface = f.map_as_toplevel_with_scale(&mut connection, window, 1.5);
     let data = f.testwl.get_surface_data(surface).unwrap();
     let fractional = data.fractional.as_ref().unwrap();
 
@@ -2394,6 +2433,12 @@ fn resource_manager_scale() {
     let fractional = data.fractional.as_ref().unwrap();
     fractional.preferred_scale(300); // 2.5 scale
     f.wait_and_dispatch();
+    assert_eq!(
+        connection.get_resource_manager(),
+        b"Xcursor.theme:\tAdwaita\nXft.dpi:\t144\n"
+    );
+
+    f.set_fractional_output_scale(&output, 2.5);
     assert_eq!(
         connection.get_resource_manager(),
         b"Xcursor.theme:\tAdwaita\nXft.dpi:\t240\n"
