@@ -35,7 +35,7 @@ use wayland_protocols::{
             wp_fractional_scale_v1::WpFractionalScaleV1,
         },
         linux_dmabuf::zv1::client::{
-            self as dmabuf,
+            zwp_linux_buffer_params_v1::{EVT_CREATED_OPCODE, ZwpLinuxBufferParamsV1},
             zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1 as DmabufFeedback,
             zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
         },
@@ -153,7 +153,7 @@ impl std::ops::DerefMut for MyWorld {
 }
 
 impl MyWorld {
-    pub(crate) fn read_events(&mut self) -> Vec<(Entity, ObjectEvent)> {
+    pub(super) fn read_events(&mut self) -> Vec<(Entity, ObjectEvent)> {
         let mut events = std::mem::take(&mut self.events);
         self.queued_events.retain(|rx| {
             match rx.try_recv() {
@@ -161,8 +161,7 @@ impl MyWorld {
                     events.push(event);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return true,
-
-                Err(_) => unreachable!(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
             }
 
             events.extend(rx.try_iter());
@@ -172,7 +171,7 @@ impl MyWorld {
     }
 }
 
-pub type Event<T> = <T as Proxy>::Event;
+type Event<T> = <T as Proxy>::Event;
 
 delegate_noop!(MyWorld: WlCompositor);
 delegate_noop!(MyWorld: WlSubcompositor);
@@ -180,7 +179,6 @@ delegate_noop!(MyWorld: WlRegion);
 delegate_noop!(MyWorld: ignore WlShm);
 delegate_noop!(MyWorld: ignore ZwpLinuxDmabufV1);
 delegate_noop!(MyWorld: ZwpRelativePointerManagerV1);
-delegate_noop!(MyWorld: ignore dmabuf::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1);
 delegate_noop!(MyWorld: XdgPositioner);
 delegate_noop!(MyWorld: WlShmPool);
 delegate_noop!(MyWorld: WpViewporter);
@@ -304,7 +302,7 @@ push_events!(ZwpLockedPointerV1);
 push_events!(WpFractionalScaleV1);
 push_events!(ZxdgToplevelDecorationV1);
 
-pub(crate) struct LateInitObjectKey<P: Proxy> {
+pub(super) struct LateInitObjectKey<P: Proxy> {
     key: OnceLock<Entity>,
     queued_events: Mutex<Vec<P::Event>>,
     sender: Mutex<Option<mpsc::Sender<(Entity, ObjectEvent)>>>,
@@ -314,7 +312,7 @@ impl<P: Proxy> LateInitObjectKey<P>
 where
     P::Event: Into<ObjectEvent>,
 {
-    pub fn init(&self, key: Entity) {
+    pub(super) fn init(&self, key: Entity) {
         self.key.set(key).expect("Object key should not be set");
         if let Some(sender) = self.sender.lock().unwrap().take() {
             for event in self.queued_events.lock().unwrap().drain(..) {
@@ -323,7 +321,7 @@ where
         }
     }
 
-    pub fn get(&self) -> Entity {
+    pub(super) fn get(&self) -> Entity {
         self.key.get().copied().expect("Object key is not set")
     }
 
@@ -357,6 +355,23 @@ impl<P: Proxy> std::ops::Deref for LateInitObjectKey<P> {
     fn deref(&self) -> &Self::Target {
         self.key.get().expect("object key has not been initialized")
     }
+}
+
+impl Dispatch<ZwpLinuxBufferParamsV1, Entity> for MyWorld {
+    fn event(
+        state: &mut Self,
+        _: &ZwpLinuxBufferParamsV1,
+        event: Event<ZwpLinuxBufferParamsV1>,
+        key: &Entity,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.events.push((*key, event.into()));
+    }
+
+    event_created_child!(MyWorld, ZwpLinuxBufferParamsV1, [
+        EVT_CREATED_OPCODE => (WlBuffer, LateInitObjectKey::new())
+    ]);
 }
 
 impl Dispatch<ZwpTabletSeatV2, Entity> for MyWorld {
@@ -395,6 +410,7 @@ macro_rules! push_or_queue_events {
     };
 }
 
+push_or_queue_events!(WlBuffer);
 push_or_queue_events!(ZwpTabletV2);
 push_or_queue_events!(ZwpTabletToolV2);
 push_or_queue_events!(ZwpTabletPadRingV2);
@@ -564,13 +580,13 @@ impl DataOfferHandler for MyWorld {
 
 delegate_activation!(MyWorld, ActivationData);
 
-pub struct ActivationData {
+pub(super) struct ActivationData {
     window: x::Window,
     data: RequestData,
 }
 
 impl ActivationData {
-    pub fn new(window: x::Window, data: RequestData) -> Self {
+    pub(super) fn new(window: x::Window, data: RequestData) -> Self {
         Self { window, data }
     }
 }

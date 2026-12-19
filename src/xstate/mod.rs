@@ -65,26 +65,34 @@ macro_rules! unwrap_or_skip_bad_window_ret {
     };
 }
 
-struct PropertyCookieWrapper<'a> {
-    connection: &'a xcb::Connection,
-    cookie: x::GetPropertyCookie,
-}
-impl PropertyCookieWrapper<'_> {
-    fn new(
-        connection: &'_ xcb::Connection,
-        cookie: x::GetPropertyCookie,
-    ) -> PropertyCookieWrapper<'_> {
-        PropertyCookieWrapper { connection, cookie }
+// Missing properties can be created. Partial or malformed values must survive a state update.
+fn get_net_wm_state(
+    connection: &xcb::Connection,
+    window: x::Window,
+    property: x::Atom,
+) -> XResult<Option<Vec<x::Atom>>> {
+    let cookie = connection.send_request(&x::GetProperty {
+        delete: false,
+        window,
+        property,
+        r#type: x::ATOM_ATOM,
+        long_offset: 0,
+        long_length: 1024,
+    });
+    let reply = connection.wait_for_reply(cookie)?;
+    if reply.r#type() == x::ATOM_NONE {
+        return Ok(Some(Vec::new()));
     }
-    /// Get the result from our property cookie.
-    fn resolve<F>(self, f: impl FnOnce(x::GetPropertyReply) -> F) -> XResult<Option<F>> {
-        let reply = self.connection.wait_for_reply(self.cookie)?;
-        if reply.r#type() == x::ATOM_NONE {
-            Ok(None)
-        } else {
-            Ok(Some(f(reply)))
-        }
+    if reply.r#type() != x::ATOM_ATOM || reply.format() != 32 || reply.bytes_after() != 0 {
+        warn!(
+            "Ignoring malformed or incomplete _NET_WM_STATE for {window:?} (type={:?}, format={}, bytes_after={})",
+            reply.r#type(),
+            reply.format(),
+            reply.bytes_after()
+        );
+        return Ok(None);
     }
+    Ok(Some(reply.value::<x::Atom>().to_vec()))
 }
 
 #[derive(Debug)]
@@ -215,7 +223,7 @@ impl XState {
         }
 
         let wm_window = connection.generate_id();
-        let selection_state = SelectionState::new(&connection, root, &atoms);
+        let selection_state = SelectionState::new(&connection, wm_window, &atoms);
         let window_atoms = WindowTypes::intern_all(&connection).unwrap();
         let settings = Settings::new(&connection, &atoms, root);
         // maximum-request-length is returned in units of 4 bytes.
@@ -234,6 +242,7 @@ impl XState {
         };
         r.create_ewmh_window();
         r.set_xsettings_owner();
+        r.update_xft_dpi_resource(r.settings.xft_dpi());
         r
     }
 
@@ -289,10 +298,13 @@ impl XState {
             self.atoms.supported,
             x::ATOM_ATOM,
             &[
+                self.atoms.wm_check,
                 self.atoms.active_win,
                 self.atoms.motif_wm_hints,
                 self.atoms.net_wm_state,
                 self.atoms.wm_fullscreen,
+                self.atoms.wm_maximized_vert,
+                self.atoms.wm_maximized_horz,
                 self.atoms.moveresize,
             ],
         );
@@ -312,7 +324,7 @@ impl XState {
                 mode: x::PropMode::Replace,
                 window: self.wm_window,
                 property: self.atoms.net_wm_name,
-                r#type: x::ATOM_STRING,
+                r#type: self.atoms.utf8_string,
                 data: b"xwayland-satellite",
             })
             .unwrap();
@@ -339,6 +351,15 @@ impl XState {
             ($err:expr) => {
                 unwrap_or_skip_bad_window!($err, continue)
             };
+        }
+
+        // Xwayland can report a temporary RandR name until it reads wl_output.name.
+        if let Some(PendingPrimary::Window(window)) = server_state.connection.pending_primary
+            && let Some(name) = server_state.window_output_name(window)
+        {
+            let connection = &mut server_state.connection;
+            connection.pending_primary = Some(PendingPrimary::Output(name));
+            connection.update_outputs(self.root);
         }
 
         let mut handled = false;
@@ -417,15 +438,17 @@ impl XState {
                         self.handle_window_properties(server_state, e.window())
                     );
                     server_state.map_window(e.window());
-                    unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
-                        &x::ChangeProperty {
-                            mode: x::PropMode::Replace,
-                            window: e.window(),
-                            property: self.atoms.wm_state,
-                            r#type: self.atoms.wm_state,
-                            data: &[WmState::Normal as u32, x::Window::none().resource_id()],
-                        }
-                    ));
+                    if !e.override_redirect() {
+                        unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
+                            &x::ChangeProperty {
+                                mode: x::PropMode::Replace,
+                                window: e.window(),
+                                property: self.atoms.wm_state,
+                                r#type: self.atoms.wm_state,
+                                data: &[WmState::Normal as u32, x::Window::none().resource_id()],
+                            }
+                        ));
+                    }
                 }
                 xcb::Event::X(x::Event::ConfigureNotify(e)) => {
                     server_state.reconfigure_window(e);
@@ -438,18 +461,14 @@ impl XState {
 
                     trace!("unmap event: {:?}", e.event());
                     server_state.unmap_window(e.window());
-                    let active_win = self
-                        .connection
-                        .wait_for_reply(self.get_property_cookie(
-                            self.root,
-                            self.atoms.active_win,
-                            x::ATOM_WINDOW,
-                            1,
-                        ))
-                        .unwrap();
-
-                    let active_win: &[x::Window] = active_win.value();
-                    if active_win[0] == e.window() {
+                    let active_win = unwrap_or_skip_bad_window_cont!(self.get_property(
+                        self.root,
+                        self.atoms.active_win,
+                        x::ATOM_WINDOW,
+                        1,
+                        |windows: &[x::Window]| windows.first().copied(),
+                    ));
+                    if active_win.flatten() == Some(e.window()) {
                         let restore_to = server_state.focus_restore_target();
                         server_state.connection.focus_window(restore_to, None);
                     }
@@ -460,16 +479,17 @@ impl XState {
                             value_list: &[x::Cw::EventMask(x::EventMask::empty())],
                         }
                     ));
-
-                    unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
-                        &x::ChangeProperty {
-                            mode: x::PropMode::Replace,
-                            window: e.window(),
-                            property: self.atoms.wm_state,
-                            r#type: self.atoms.wm_state,
-                            data: &[WmState::Withdrawn as u32, x::Window::none().resource_id()],
-                        }
-                    ));
+                    if !server_state.is_override_redirect(e.window()) {
+                        unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
+                            &x::ChangeProperty {
+                                mode: x::PropMode::Replace,
+                                window: e.window(),
+                                property: self.atoms.wm_state,
+                                r#type: self.atoms.wm_state,
+                                data: &[WmState::Withdrawn as u32, x::Window::none().resource_id()],
+                            }
+                        ));
+                    }
                 }
                 xcb::Event::X(x::Event::DestroyNotify(e)) => {
                     debug!("destroying window {:?}", e.window());
@@ -542,13 +562,15 @@ impl XState {
             }
             x if x == self.atoms.wl_surface_serial => {
                 let x::ClientMessageData::Data32(data) = e.data() else {
-                    unreachable!();
+                    warn!("Invalid data format for WL_SURFACE_SERIAL client message");
+                    return;
                 };
                 server_state.set_window_serial(e.window(), [data[0], data[1]]);
             }
             x if x == self.atoms.net_wm_state => {
                 let x::ClientMessageData::Data32(data) = e.data() else {
-                    unreachable!();
+                    warn!("Invalid data format for _NET_WM_STATE client message");
+                    return;
                 };
                 let Ok(action) = SetState::try_from(data[0]) else {
                     warn!("unknown action for _NET_WM_STATE: {}", data[0]);
@@ -559,21 +581,26 @@ impl XState {
 
                 trace!("_NET_WM_STATE ({action:?}) props: {prop1:?} {prop2:?}");
 
-                for prop in [prop1, prop2] {
-                    match prop {
-                        x if x == self.atoms.wm_fullscreen => {
-                            server_state.set_fullscreen(e.window(), action);
-                        }
-                        _ => {}
-                    }
+                let is_maximized = |atom: x::Atom| {
+                    atom == self.atoms.wm_maximized_vert || atom == self.atoms.wm_maximized_horz
+                };
+                if is_maximized(prop1) || is_maximized(prop2) {
+                    server_state.set_maximized(e.window(), action);
+                }
+                if prop1 == self.atoms.wm_fullscreen || prop2 == self.atoms.wm_fullscreen {
+                    server_state.set_fullscreen(e.window(), action);
                 }
             }
             x if x == self.atoms.active_win => {
-                server_state.activate_window(e.window());
+                let win = e.window();
+                if win != self.root && win != x::WINDOW_NONE {
+                    server_state.activate_window(win);
+                }
             }
             x if x == self.atoms.moveresize => {
                 let x::ClientMessageData::Data32(data) = e.data() else {
-                    unreachable!();
+                    warn!("Invalid data format for _NET_WM_MOVERESIZE client message");
+                    return;
                 };
 
                 let (_x_root, _y_root) = (data[0], data[1]);
@@ -582,8 +609,7 @@ impl XState {
                     return;
                 };
                 let button = data[3];
-                // XXX: This can technically be driven by keyboard events and other mouse buttons as well,
-                // but I haven't found an application that does this yet. We'll cross that bridge when we get to it.
+                // Only button 1 has a saved Wayland serial for move and resize.
                 if button != 1 {
                     warn!(
                         "Attempted move/resize of {:?} with non left click button ({button})",
@@ -646,9 +672,7 @@ impl XState {
             server_state.set_size_hints(window, hints);
         }
 
-        if let Some(protocols) = self.get_protocols(window)? {
-            server_state.set_take_focus(window, protocols.contains(&self.atoms.wm_take_focus));
-        }
+        server_state.set_take_focus(window, self.supports_take_focus(window)?);
 
         let motif_wm_hints = self.get_motif_wm_hints(window)?;
         if let Some(decorations) = motif_wm_hints.as_ref().and_then(|m| m.decorations) {
@@ -660,6 +684,17 @@ impl XState {
             server_state.set_win_hints(window, hints);
         }
 
+        if let Some(states) = get_net_wm_state(&self.connection, window, self.atoms.net_wm_state)? {
+            if states.contains(&self.atoms.wm_maximized_vert)
+                || states.contains(&self.atoms.wm_maximized_horz)
+            {
+                server_state.set_win_maximized(window, true);
+            }
+            if states.contains(&self.atoms.wm_fullscreen) {
+                server_state.set_win_fullscreen(window, true);
+            }
+        }
+
         let transient_for = self.get_transient_for(window)?;
         let override_redirect = self.get_override_redirect(window)?;
         server_state.set_override_redirect(window, override_redirect);
@@ -667,6 +702,15 @@ impl XState {
         let window_types = self
             .get_net_wm_window_types(window)?
             .unwrap_or_else(Vec::new);
+
+        let is_menu = window_types.iter().any(|&atom| {
+            atom == self.window_atoms.dropdown_menu
+                || atom == self.window_atoms.popup_menu
+                || atom == self.window_atoms.menu
+                || atom == self.window_atoms.tooltip
+                || atom == self.window_atoms.combo
+        });
+        server_state.set_win_is_menu(window, is_menu);
 
         let heuristics = WindowRoleHeuristics {
             override_redirect,
@@ -692,121 +736,140 @@ impl XState {
         Ok(())
     }
 
-    fn get_property_cookie(
+    fn get_property<P: x::PropEl, T>(
         &self,
         window: x::Window,
         property: x::Atom,
         ty: x::Atom,
         long_length: u32,
-    ) -> x::GetPropertyCookie {
-        self.connection.send_request(&x::GetProperty {
+        read: impl FnOnce(&[P]) -> T,
+    ) -> XResult<Option<T>> {
+        let cookie = self.connection.send_request(&x::GetProperty {
             delete: false,
             window,
             property,
             r#type: ty,
             long_offset: 0,
             long_length,
-        })
+        });
+        let reply = self.connection.wait_for_reply(cookie)?;
+        // XCB asserts on a format mismatch. The requested type alone does not guarantee it.
+        if reply.r#type() != ty || reply.format() != P::FORMAT {
+            return Ok(None);
+        }
+        Ok(Some(read(reply.value())))
     }
 
     fn get_wm_class(&self, window: x::Window) -> XResult<Option<String>> {
-        let cookie = self.get_property_cookie(window, x::ATOM_WM_CLASS, x::ATOM_STRING, 256);
-        let resolver = move |reply: x::GetPropertyReply| {
-            let data: &[u8] = reply.value();
-            trace!("wm class data: {data:?}");
-            // wm class (normally) is instance + class - ignore instance
-            let mut fields = data.split(|b| *b == 0u8).filter(|s| !s.is_empty());
-            let instance = fields.next();
-            let class = fields.next().or(instance).unwrap_or(&[]);
-            trace!("{window:?} class: {class:?}");
-            String::from_utf8_lossy(class).to_string()
-        };
-        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
+        self.get_property(
+            window,
+            x::ATOM_WM_CLASS,
+            x::ATOM_STRING,
+            256,
+            |data: &[u8]| {
+                trace!("wm class data: {data:?}");
+                // WM_CLASS stores the instance before the class.
+                let mut fields = data.split(|b| *b == 0u8).filter(|s| !s.is_empty());
+                let instance = fields.next();
+                let class = fields.next().or(instance).unwrap_or(&[]);
+                trace!("{window:?} class: {class:?}");
+                String::from_utf8_lossy(class).to_string()
+            },
+        )
     }
 
     fn get_wm_name(&self, window: x::Window) -> XResult<Option<WmName>> {
-        let cookie = self.get_property_cookie(window, x::ATOM_WM_NAME, x::ATOM_STRING, 256);
-        let resolver = |reply: x::GetPropertyReply| {
-            let data: &[u8] = reply.value();
-            // strip trailing zeros or wayland-rs will lose its mind
-            // https://github.com/Smithay/wayland-rs/issues/748
-            let data = data.split(|byte| *byte == 0).next().unwrap();
-            let name = String::from_utf8_lossy(data).to_string();
-            WmName::WmName(name)
-        };
-
-        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
+        self.get_property(
+            window,
+            x::ATOM_WM_NAME,
+            x::ATOM_STRING,
+            256,
+            |data: &[u8]| {
+                // Wayland strings cannot contain embedded NULs.
+                // https://github.com/Smithay/wayland-rs/issues/748
+                let data = data.split(|byte| *byte == 0).next().unwrap();
+                WmName::WmName(String::from_utf8_lossy(data).into_owned())
+            },
+        )
     }
 
     fn get_net_wm_name(&self, window: x::Window) -> XResult<Option<WmName>> {
-        let cookie =
-            self.get_property_cookie(window, self.atoms.net_wm_name, self.atoms.utf8_string, 256);
-        let resolver = |reply: x::GetPropertyReply| {
-            let data: &[u8] = reply.value();
-            let data = data.split(|byte| *byte == 0).next().unwrap();
-            let name = String::from_utf8_lossy(data).to_string();
-            WmName::NetWmName(name)
-        };
-
-        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
+        self.get_property(
+            window,
+            self.atoms.net_wm_name,
+            self.atoms.utf8_string,
+            256,
+            |data: &[u8]| {
+                let data = data.split(|byte| *byte == 0).next().unwrap();
+                WmName::NetWmName(String::from_utf8_lossy(data).into_owned())
+            },
+        )
     }
 
     fn get_wm_hints(&self, window: x::Window) -> XResult<Option<WmHints>> {
-        let cookie = self.get_property_cookie(window, x::ATOM_WM_HINTS, x::ATOM_WM_HINTS, 9);
-        let resolver = |reply: x::GetPropertyReply| {
-            let data: &[u32] = reply.value();
-            let hints = WmHints::from(data);
-            trace!("wm hints: {hints:?}");
-            hints
-        };
-        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
+        self.get_property(
+            window,
+            x::ATOM_WM_HINTS,
+            x::ATOM_WM_HINTS,
+            9,
+            |data: &[u32]| {
+                let hints = WmHints::from(data);
+                trace!("wm hints: {hints:?}");
+                hints
+            },
+        )
     }
 
-    fn get_protocols(&self, window: x::Window) -> XResult<Option<Vec<x::Atom>>> {
-        let cookie = self.get_property_cookie(window, self.atoms.wm_protocols, x::ATOM_ATOM, 10);
-        let resolver = |reply: x::GetPropertyReply| reply.value::<x::Atom>().to_vec();
-        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
+    fn supports_take_focus(&self, window: x::Window) -> XResult<bool> {
+        self.get_property(
+            window,
+            self.atoms.wm_protocols,
+            x::ATOM_ATOM,
+            10,
+            |protocols: &[x::Atom]| protocols.contains(&self.atoms.wm_take_focus),
+        )
+        .map(Option::unwrap_or_default)
     }
 
     fn get_wm_size_hints(&self, window: x::Window) -> XResult<Option<WmNormalHints>> {
-        let cookie =
-            self.get_property_cookie(window, x::ATOM_WM_NORMAL_HINTS, x::ATOM_WM_SIZE_HINTS, 9);
-        let resolver = |reply: x::GetPropertyReply| {
-            let data: &[u32] = reply.value();
-            WmNormalHints::from(data)
-        };
-
-        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
+        self.get_property(
+            window,
+            x::ATOM_WM_NORMAL_HINTS,
+            x::ATOM_WM_SIZE_HINTS,
+            9,
+            |data: &[u32]| WmNormalHints::from(data),
+        )
     }
 
     fn get_motif_wm_hints(&self, window: x::Window) -> XResult<Option<motif::Hints>> {
-        let cookie = self.get_property_cookie(
+        self.get_property(
             window,
             self.atoms.motif_wm_hints,
             self.atoms.motif_wm_hints,
             5,
-        );
-        let resolver = |reply: x::GetPropertyReply| {
-            let data: &[u32] = reply.value();
-            motif::Hints::from(data)
-        };
-
-        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
+            |data: &[u32]| motif::Hints::from(data),
+        )
     }
 
     fn get_transient_for(&self, window: x::Window) -> XResult<Option<x::Window>> {
-        let cookie =
-            self.get_property_cookie(window, self.atoms.wm_transient_for, x::ATOM_WINDOW, 1);
-        let resolver = |reply: x::GetPropertyReply| reply.value::<x::Window>().first().copied();
-        PropertyCookieWrapper::new(&self.connection, cookie)
-            .resolve(resolver)
-            .map(Option::flatten)
+        self.get_property(
+            window,
+            self.atoms.wm_transient_for,
+            x::ATOM_WINDOW,
+            1,
+            |data: &[x::Window]| data.first().copied(),
+        )
+        .map(Option::flatten)
     }
 
     fn get_net_wm_window_types(&self, window: x::Window) -> XResult<Option<Vec<x::Atom>>> {
-        let cookie = self.get_property_cookie(window, self.window_atoms.ty, x::ATOM_ATOM, 10);
-        let resolver = |reply: x::GetPropertyReply| reply.value::<x::Atom>().to_vec();
-        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
+        self.get_property(
+            window,
+            self.window_atoms.ty,
+            x::ATOM_ATOM,
+            10,
+            <[x::Atom]>::to_vec,
+        )
     }
 
     fn get_override_redirect(&self, window: x::Window) -> XResult<bool> {
@@ -845,6 +908,12 @@ impl XState {
         if self.handle_selection_property_change(&event) {
             return;
         }
+        if event.atom() == self.atoms.wm_protocols {
+            let take_focus =
+                unwrap_or_skip_bad_window_ret!(self.supports_take_focus(event.window()));
+            server_state.set_take_focus(event.window(), take_focus);
+            return;
+        }
         if event.state() == x::Property::Delete {
             debug!(
                 "ignoring delete for property {:?}",
@@ -857,32 +926,41 @@ impl XState {
 
         match event.atom() {
             x if x == x::ATOM_WM_HINTS => {
-                let hints = unwrap_or_skip_bad_window_ret!(self.get_wm_hints(window)).unwrap();
-                server_state.set_win_hints(window, hints);
+                if let Some(hints) = unwrap_or_skip_bad_window_ret!(self.get_wm_hints(window)) {
+                    server_state.set_win_hints(window, hints);
+                }
             }
             x if x == x::ATOM_WM_NORMAL_HINTS => {
-                let hints = unwrap_or_skip_bad_window_ret!(self.get_wm_size_hints(window)).unwrap();
-                server_state.set_size_hints(window, hints);
+                if let Some(hints) = unwrap_or_skip_bad_window_ret!(self.get_wm_size_hints(window))
+                {
+                    server_state.set_size_hints(window, hints);
+                }
             }
             x if x == x::ATOM_WM_NAME => {
-                let name = unwrap_or_skip_bad_window_ret!(self.get_wm_name(window)).unwrap();
-                server_state.set_win_title(window, name);
+                if let Some(name) = unwrap_or_skip_bad_window_ret!(self.get_wm_name(window)) {
+                    server_state.set_win_title(window, name);
+                }
             }
             x if x == self.atoms.net_wm_name => {
-                let name = unwrap_or_skip_bad_window_ret!(self.get_net_wm_name(window)).unwrap();
-                server_state.set_win_title(window, name);
+                if let Some(name) = unwrap_or_skip_bad_window_ret!(self.get_net_wm_name(window)) {
+                    server_state.set_win_title(window, name);
+                }
             }
             x if x == x::ATOM_WM_CLASS => {
-                let class = unwrap_or_skip_bad_window_ret!(self.get_wm_class(window)).unwrap();
-                server_state.set_win_class(window, class);
+                if let Some(class) = unwrap_or_skip_bad_window_ret!(self.get_wm_class(window)) {
+                    server_state.set_win_class(window, class);
+                }
             }
             x if x == self.atoms.motif_wm_hints => {
-                let motif_hints =
-                    unwrap_or_skip_bad_window_ret!(self.get_motif_wm_hints(window)).unwrap();
-                if let Some(decorations) = motif_hints.decorations {
+                if let Some(motif_hints) =
+                    unwrap_or_skip_bad_window_ret!(self.get_motif_wm_hints(window))
+                    && let Some(decorations) = motif_hints.decorations
+                {
                     server_state.set_win_decorations(window, decorations);
                 }
             }
+            // On mapped windows the WM owns this property. Requests arrive as client messages.
+            x if x == self.atoms.net_wm_state => {}
             x if x == self.atoms.net_wm_user_time => {
                 trace!("changed property _NET_WM_USER_TIME for {window:?}");
             }
@@ -917,6 +995,8 @@ xcb::atoms_struct! {
         wm_pid => b"_NET_WM_PID" only_if_exists = false,
         net_wm_state => b"_NET_WM_STATE" only_if_exists = false,
         wm_fullscreen => b"_NET_WM_STATE_FULLSCREEN" only_if_exists = false,
+        wm_maximized_vert => b"_NET_WM_STATE_MAXIMIZED_VERT" only_if_exists = false,
+        wm_maximized_horz => b"_NET_WM_STATE_MAXIMIZED_HORZ" only_if_exists = false,
         active_win => b"_NET_ACTIVE_WINDOW" only_if_exists = false,
         client_list => b"_NET_CLIENT_LIST" only_if_exists = false,
         supported => b"_NET_SUPPORTED" only_if_exists = false,
@@ -1002,16 +1082,17 @@ pub struct WmNormalHints {
 impl From<&[u32]> for WmNormalHints {
     fn from(value: &[u32]) -> Self {
         let mut ret = Self::default();
-        let flags = WmSizeHintsFlags::from_bits_truncate(value[0]);
+        let flags =
+            WmSizeHintsFlags::from_bits_truncate(value.first().copied().unwrap_or_default());
 
-        if flags.contains(WmSizeHintsFlags::ProgramMinSize) {
+        if flags.contains(WmSizeHintsFlags::ProgramMinSize) && value.len() >= 7 {
             ret.min_size = Some(WinSize {
                 width: value[5] as _,
                 height: value[6] as _,
             });
         }
 
-        if flags.contains(WmSizeHintsFlags::ProgramMaxSize) {
+        if flags.contains(WmSizeHintsFlags::ProgramMaxSize) && value.len() >= 9 {
             ret.max_size = Some(WinSize {
                 width: value[7] as _,
                 height: value[8] as _,
@@ -1031,16 +1112,15 @@ pub struct WmHints {
 impl From<&[u32]> for WmHints {
     fn from(value: &[u32]) -> Self {
         let mut ret = Self::default();
-        let flags = WmHintsFlags::from_bits_truncate(value[0]);
+        let flags = WmHintsFlags::from_bits_truncate(value.first().copied().unwrap_or_default());
 
         if flags.contains(WmHintsFlags::WindowGroup) {
-            let window = x::Window::new(value[8]);
-            ret.window_group = Some(window);
+            ret.window_group = value.get(8).copied().map(x::Window::new);
         }
 
         // if input hint isn't present, set it to true anyways in case the client is misbehaving
         ret.accepts_input = true;
-        if flags.contains(WmHintsFlags::Input) && value[1] == 0 {
+        if flags.contains(WmHintsFlags::Input) && value.get(1) == Some(&0) {
             ret.accepts_input = false;
         }
 
@@ -1098,13 +1178,13 @@ mod motif {
         fn from(value: &[u32]) -> Self {
             let mut ret = Self::default();
 
-            let flags = HintsFlags::from_bits_truncate(value[0]);
+            let flags = HintsFlags::from_bits_truncate(value.first().copied().unwrap_or_default());
 
             if flags.contains(HintsFlags::Functions) {
-                ret.functions = Some(Functions::from_bits_truncate(value[1]));
+                ret.functions = value.get(1).copied().map(Functions::from_bits_truncate);
             }
             if flags.contains(HintsFlags::Decorations) {
-                ret.decorations = Some(Decorations::from_bits_truncate(value[2]));
+                ret.decorations = value.get(2).copied().map(Decorations::from_bits_truncate);
             }
 
             ret
@@ -1207,6 +1287,13 @@ impl WindowRoleHeuristics {
             match ty {
                 x if x == window_atoms.normal => return WindowRole::Toplevel,
                 x if x == window_atoms.dialog => {
+                    let is_steam = self
+                        .wm_class
+                        .as_deref()
+                        .is_some_and(|c| c == "steam" || c == "steamwebhelper");
+                    if is_steam {
+                        return WindowRole::Toplevel;
+                    }
                     return WindowRole::new_basic(
                         self.has_transient_for && motif_no_decor && forced_size,
                     );
@@ -1261,6 +1348,16 @@ pub enum SetState {
     Toggle,
 }
 
+impl SetState {
+    pub(crate) fn apply(self, current: bool) -> bool {
+        match self {
+            Self::Remove => false,
+            Self::Add => true,
+            Self::Toggle => !current,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, num_enum::TryFromPrimitive)]
 #[repr(u32)]
 pub enum WmState {
@@ -1286,11 +1383,17 @@ pub enum MoveResizeDirection {
     Cancel,
 }
 
+enum PendingPrimary {
+    Window(x::Window),
+    Output(String),
+}
+
 pub struct RealConnection {
     atoms: Atoms,
     connection: Rc<xcb::Connection>,
     outputs: HashMap<String, xcb::randr::Output>,
     primary_output: xcb::randr::Output,
+    pending_primary: Option<PendingPrimary>,
 }
 
 impl RealConnection {
@@ -1300,6 +1403,25 @@ impl RealConnection {
             connection,
             outputs: Default::default(),
             primary_output: Xid::none(),
+            pending_primary: None,
+        }
+    }
+
+    fn set_primary_output(&mut self, output: xcb::randr::Output) {
+        if output == self.primary_output {
+            return;
+        }
+        // RandR requires a valid window even when focus is cleared.
+        if let Err(error) = self
+            .connection
+            .send_and_check_request(&xcb::randr::SetOutputPrimary {
+                window: self.root_window(),
+                output,
+            })
+        {
+            warn!("Could not set primary output to {output:?}: {error}");
+        } else {
+            self.primary_output = output;
         }
     }
 
@@ -1314,18 +1436,20 @@ impl RealConnection {
             .expect("Couldn't grab screen resources");
 
         for output in reply.outputs().iter().copied() {
-            let reply = self
-                .connection
-                .wait_for_reply(self.connection.send_request(&xcb::randr::GetOutputInfo {
+            // An output may disappear between GetScreenResources and GetOutputInfo.
+            let Ok(reply) = self.connection.wait_for_reply(self.connection.send_request(
+                &xcb::randr::GetOutputInfo {
                     output,
                     config_timestamp: reply.config_timestamp(),
-                }))
-                .expect("Couldn't get output info");
-
-            let name = std::str::from_utf8(reply.name())
-                .unwrap_or_else(|_| panic!("couldn't parse output name: {:?}", reply.name()));
-
-            self.outputs.insert(name.to_string(), output);
+                },
+            )) else {
+                continue;
+            };
+            if reply.status() == xcb::randr::SetConfig::Success
+                && let Ok(name) = std::str::from_utf8(reply.name())
+            {
+                self.outputs.insert(name.to_string(), output);
+            }
         }
 
         self.primary_output = self
@@ -1341,10 +1465,61 @@ impl RealConnection {
             "new outputs: {:?} | primary: {:?}",
             self.outputs, self.primary_output
         );
+        if let Some(PendingPrimary::Output(name)) = &self.pending_primary
+            && let Some(output) = self.outputs.get(name).copied()
+        {
+            self.pending_primary = None;
+            self.set_primary_output(output);
+        }
     }
 
     fn root_window(&self) -> x::Window {
         self.connection.get_setup().roots().next().unwrap().root()
+    }
+
+    fn update_net_wm_state(&mut self, window: x::Window, add: &[x::Atom], remove: &[x::Atom]) {
+        let mut states = match get_net_wm_state(&self.connection, window, self.atoms.net_wm_state) {
+            Ok(Some(states)) => states,
+            Ok(None) => return,
+            Err(e) => {
+                warn!("Failed to read _NET_WM_STATE on {window:?} ({e:?})");
+                return;
+            }
+        };
+        let old_len = states.len();
+        states.retain(|atom| !remove.contains(atom));
+        let mut changed = states.len() != old_len;
+        for atom in add {
+            if !states.contains(atom) {
+                states.push(*atom);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        if let Err(e) = self
+            .connection
+            .send_and_check_request(&x::ChangeProperty::<x::Atom> {
+                mode: x::PropMode::Replace,
+                window,
+                property: self.atoms.net_wm_state,
+                r#type: x::ATOM_ATOM,
+                data: &states,
+            })
+        {
+            warn!("Failed to update _NET_WM_STATE on {window:?} ({e})");
+        }
+    }
+
+    fn is_override_redirect(&self, window: x::Window) -> bool {
+        self.connection
+            .wait_for_reply(
+                self.connection
+                    .send_request(&x::GetWindowAttributes { window }),
+            )
+            .map(|w| w.override_redirect())
+            .unwrap_or(false)
     }
 }
 
@@ -1372,23 +1547,19 @@ impl XConnection for RealConnection {
     }
 
     fn set_fullscreen(&mut self, window: x::Window, fullscreen: bool) {
-        let data = if fullscreen {
-            std::slice::from_ref(&self.atoms.wm_fullscreen)
+        if fullscreen {
+            self.update_net_wm_state(window, &[self.atoms.wm_fullscreen], &[]);
         } else {
-            &[]
-        };
+            self.update_net_wm_state(window, &[], &[self.atoms.wm_fullscreen]);
+        }
+    }
 
-        if let Err(e) = self
-            .connection
-            .send_and_check_request(&x::ChangeProperty::<x::Atom> {
-                mode: x::PropMode::Replace,
-                window,
-                property: self.atoms.net_wm_state,
-                r#type: x::ATOM_ATOM,
-                data,
-            })
-        {
-            warn!("Failed to set fullscreen state on {window:?} ({e})");
+    fn set_maximized(&mut self, window: x::Window, maximized: bool) {
+        let max_atoms = [self.atoms.wm_maximized_vert, self.atoms.wm_maximized_horz];
+        if maximized {
+            self.update_net_wm_state(window, &max_atoms, &[]);
+        } else {
+            self.update_net_wm_state(window, &[], &max_atoms);
         }
     }
 
@@ -1411,43 +1582,29 @@ impl XConnection for RealConnection {
         }) {
             debug!("ChangeProperty failed ({window:?}: {e:?})");
         }
-        if let Err(e) = self.connection.send_and_check_request(&x::ChangeProperty {
-            mode: x::PropMode::Replace,
-            window,
-            property: self.atoms.wm_state,
-            r#type: self.atoms.wm_state,
-            data: &[WmState::Normal as u32, 0],
-        }) {
+        if window != x::WINDOW_NONE
+            && !self.is_override_redirect(window)
+            && let Err(e) = self.connection.send_and_check_request(&x::ChangeProperty {
+                mode: x::PropMode::Replace,
+                window,
+                property: self.atoms.wm_state,
+                r#type: self.atoms.wm_state,
+                data: &[WmState::Normal as u32, 0],
+            })
+        {
             debug!("ChangeProperty failed ({window:?}: {e:?})");
         }
 
-        if let Some(name) = output_name {
-            let Some(output) = self.outputs.get(&name).copied() else {
-                warn!("Couldn't find output {name}, primary output will be wrong");
-                return;
-            };
-            if output == self.primary_output {
-                debug!("primary output is already {name}");
-                return;
-            }
-
-            if let Err(e) = self
-                .connection
-                .send_and_check_request(&xcb::randr::SetOutputPrimary { window, output })
-            {
-                warn!("Couldn't set output {name} as primary: {e:?}");
-            } else {
-                debug!("set {name} as primary output");
-                self.primary_output = output;
-            }
+        self.pending_primary = None;
+        if let Some(output) = output_name.as_ref().and_then(|name| self.outputs.get(name)) {
+            self.set_primary_output(*output);
         } else {
-            let _ = self
-                .connection
-                .send_and_check_request(&xcb::randr::SetOutputPrimary {
-                    window,
-                    output: Xid::none(),
-                });
-            self.primary_output = Xid::none();
+            if window != x::WINDOW_NONE {
+                self.pending_primary = Some(PendingPrimary::Window(window));
+            }
+            if output_name.is_none() {
+                self.set_primary_output(Xid::none());
+            }
         }
     }
 
@@ -1478,9 +1635,10 @@ impl XConnection for RealConnection {
         });
         let reply = unwrap_or_skip_bad_window_ret!(self.connection.wait_for_reply(cookie));
 
-        if reply
-            .value::<x::Atom>()
-            .contains(&self.atoms.wm_delete_window)
+        if reply.format() == 32
+            && reply
+                .value::<x::Atom>()
+                .contains(&self.atoms.wm_delete_window)
         {
             let data = [self.atoms.wm_delete_window.resource_id(), 0, 0, 0, 0];
             let event = &x::ClientMessageEvent::new(
