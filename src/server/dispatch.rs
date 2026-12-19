@@ -1,9 +1,11 @@
 use super::*;
+use cursor_shape::{PointerCursor, SentCursor};
 use hecs::{CommandBuffer, DynamicBundle};
 use log::{debug, error, trace, warn};
 use macros::simple_event_shunt;
 use std::sync::{Arc, OnceLock};
 use wayland_client::globals::Global;
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
 use wayland_protocols::{
     wp::{
         fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1,
@@ -65,6 +67,155 @@ use wayland_server::{
     },
 };
 
+impl<S: X11Selection> InnerServerState<S> {
+    /// Record that Xwayland uses `surface` as a cursor image and return the
+    /// hotspot to forward, in logical coordinates.
+    ///
+    /// The image is not attached yet (Xwayland attaches it right after
+    /// `set_cursor`), so this uses the factor the surface's last image needed;
+    /// `WlSurface::Attach` corrects it once the new image's size is known.
+    fn mark_cursor_surface(
+        &mut self,
+        surface: Option<Entity>,
+        owner: event::CursorOwner,
+        serial: u32,
+        hotspot_x: i32,
+        hotspot_y: i32,
+    ) -> (i32, i32) {
+        let Some(surface) = surface else {
+            return (hotspot_x, hotspot_y);
+        };
+        let scale = self.global_scale;
+        let factor = self
+            .world
+            .get::<&event::CursorSurface>(surface)
+            .ok()
+            .filter(|cursor| cursor.scale == scale)
+            .map_or(scale, |cursor| cursor.factor);
+        let cursor = event::CursorSurface {
+            scale,
+            owner,
+            serial,
+            hotspot: (hotspot_x, hotspot_y),
+            factor,
+        };
+        if self.world.insert(surface, (cursor,)).is_err() {
+            return (hotspot_x, hotspot_y);
+        }
+        cursor.logical_hotspot()
+    }
+
+    /// Record the name of the X cursor now displayed (from XFixes) and resend
+    /// the cursor of every pointer whose shape/image choice it changes.
+    pub(crate) fn set_x_cursor_name(&mut self, name: Option<&str>) {
+        let shape = name.and_then(cursor_shape::shape_for_x_cursor_name);
+        debug!("x cursor name {name:?} -> shape {shape:?}");
+        if shape == self.x_cursor_shape {
+            return;
+        }
+        self.x_cursor_shape = shape;
+        let pointers: Vec<Entity> = self
+            .world
+            .query::<&PointerCursor>()
+            .iter()
+            .map(|(entity, _)| entity)
+            .collect();
+        for pointer in pointers {
+            self.apply_pointer_cursor(pointer);
+        }
+    }
+
+    /// Send the compositor what the X cursor of `pointer` should look like: a
+    /// cursor shape when the displayed X cursor has a known name and the
+    /// compositor supports shapes, otherwise Xwayland's image.
+    fn apply_pointer_cursor(&self, pointer: Entity) {
+        let Ok(mut cursor) = self.world.get::<&mut PointerCursor>(pointer) else {
+            return;
+        };
+        let device = self.world.get::<&WpCursorShapeDeviceV1>(pointer).ok();
+        let wanted = cursor.wanted(self.x_cursor_shape, device.is_some());
+        if cursor.sent == Some((cursor.serial, wanted)) {
+            return;
+        }
+        let Ok(c_pointer) = self.world.get::<&client::wl_pointer::WlPointer>(pointer) else {
+            return;
+        };
+        match wanted {
+            SentCursor::Hidden => c_pointer.set_cursor(cursor.serial, None, 0, 0),
+            SentCursor::Shape(shape) => device.unwrap().set_shape(cursor.serial, shape),
+            SentCursor::Image { surface, hotspot } => {
+                let Ok(c_surface) = self.world.get::<&client::wl_surface::WlSurface>(surface)
+                else {
+                    return;
+                };
+                c_pointer.set_cursor(cursor.serial, Some(&c_surface), hotspot.0, hotspot.1);
+            }
+        }
+        cursor.sent = Some((cursor.serial, wanted));
+    }
+
+    /// Size a cursor surface's viewport for the image being attached, and
+    /// re-send `set_cursor` if the hotspot forwarded earlier assumed the wrong
+    /// factor.
+    fn update_cursor_image(&self, surface: Entity, buffer: Option<&WlBuffer>) {
+        let Ok(mut cursor) = self.world.get::<&mut event::CursorSurface>(surface) else {
+            return;
+        };
+        let size = buffer.and_then(|b| {
+            let entity: Entity = b.data().copied()?;
+            self.world
+                .get::<&event::BufferSize>(entity)
+                .ok()
+                .map(|s| *s)
+        });
+        let sent_hotspot = cursor.logical_hotspot();
+        if let Some(size) = size {
+            cursor.factor =
+                event::CursorSurface::factor_for(cursor.scale, event::cursor_base_size(), size);
+        }
+
+        let viewport = self.world.get::<&WpViewport>(surface).unwrap();
+        match size.and_then(|size| cursor.destination(size)) {
+            Some((width, height)) => viewport.set_destination(width, height),
+            None => viewport.set_destination(-1, -1),
+        }
+
+        let hotspot = cursor.logical_hotspot();
+        if hotspot == sent_hotspot {
+            return;
+        }
+        let c_surface = self
+            .world
+            .get::<&client::wl_surface::WlSurface>(surface)
+            .unwrap();
+        match cursor.owner {
+            event::CursorOwner::Pointer(pointer) => {
+                drop(c_surface);
+                drop(viewport);
+                drop(cursor);
+                let still_current = self
+                    .world
+                    .get::<&mut PointerCursor>(pointer)
+                    .ok()
+                    .filter(|current| current.surface == Some(surface))
+                    .map(|mut current| current.hotspot = hotspot)
+                    .is_some();
+                if still_current {
+                    self.apply_pointer_cursor(pointer);
+                }
+            }
+            event::CursorOwner::TabletTool(tool) => {
+                if let Ok(tool) = self
+                    .world
+                    .get::<&c_tablet::zwp_tablet_tool_v2::ZwpTabletToolV2>(tool)
+                {
+                    tool.set_cursor(cursor.serial, Some(&c_surface), hotspot.0, hotspot.1);
+                }
+            }
+        }
+    }
+}
+
 // noop
 impl<S: X11Selection> Dispatch<WlCallback, ()> for InnerServerState<S> {
     fn request(
@@ -91,9 +242,11 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
         data_init: &mut wayland_server::DataInit<'_, Self>,
     ) {
         let data = state.world.entity(*entity).unwrap();
-        let mut role = data.get::<&mut SurfaceRole>();
-        let xdg = role.as_ref().and_then(|role| role.xdg());
-        let configured = xdg.is_none_or(|xdg| xdg.configured);
+        let configured = data
+            .get::<&SurfaceRole>()
+            .as_deref()
+            .and_then(|role| role.xdg())
+            .is_none_or(|xdg| xdg.configured);
         let client = data.get::<&client::wl_surface::WlSurface>().unwrap();
 
         let mut cmd = CommandBuffer::new();
@@ -102,6 +255,9 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
             Request::<WlSurface>::Attach { buffer, x, y } => {
                 if buffer.is_none() {
                     trace!("xwayland attached null buffer to {client:?}");
+                }
+                if data.has::<event::CursorSurface>() {
+                    state.update_cursor_image(*entity, buffer.as_ref());
                 }
                 let buffer = buffer.as_ref().map(|b| {
                     let entity: Entity = b.data().copied().unwrap();
@@ -146,9 +302,21 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
                     cmd.despawn(*entity);
                 }
 
-                if let Some(role) = role.as_mut() {
+                let mut query = data.query::<(&WpViewport, Option<&WpFractionalScaleV1>)>();
+                let (viewport, fractional) = query.get().unwrap();
+                viewport.destroy();
+                if let Some(f) = fractional {
+                    f.destroy();
+                    cmd.remove_one::<WpFractionalScaleV1>(*entity);
+                }
+
+                cmd.remove_one::<ActiveInputRegion>(*entity);
+
+                if let Some(mut role) = data.get::<&mut SurfaceRole>() {
                     role.destroy();
                 }
+                cmd.remove_one::<SurfaceRole>(*entity);
+
                 client.destroy();
 
                 debug!(
@@ -156,50 +324,249 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
                     data.get::<&WlSurface>().unwrap().id().protocol_id()
                 );
 
-                let mut query = data.query::<(&WpViewport, Option<&WpFractionalScaleV1>)>();
-                let (viewport, fractional) = query.get().unwrap();
-                viewport.destroy();
-
                 cmd.remove::<event::SurfaceBundle>(*entity);
-                if let Some(f) = fractional {
-                    f.destroy();
-                    cmd.remove_one::<WpFractionalScaleV1>(*entity);
-                }
             }
             Request::<WlSurface>::SetBufferScale { scale } => {
                 client.set_buffer_scale(scale);
             }
             Request::<WlSurface>::SetInputRegion { region } => {
-                let region = region.as_ref().map(|r| r.data().unwrap());
-                client.set_input_region(region);
+                if !state.compositor_scaling {
+                    client.set_input_region(
+                        region
+                            .as_ref()
+                            .map(|r| &r.data::<RegionData>().unwrap().raw),
+                    );
+                } else if let Some(region) = region {
+                    // Snapshot now: the caller may mutate or destroy the wl_region immediately.
+                    let mut active = ActiveInputRegion {
+                        compositor: state.compositor.clone(),
+                        qh: state.qh.clone(),
+                        ops: region_ops(&region),
+                        applied_scale: None,
+                    };
+                    active.apply(&state.world, *entity, &client);
+                    cmd.insert_one(*entity, active);
+                } else {
+                    client.set_input_region(None);
+                    cmd.remove_one::<ActiveInputRegion>(*entity);
+                }
             }
             other => warn!("unhandled surface request: {other:?}"),
         }
 
         drop(client);
-        drop(role);
 
         cmd.run_on(&mut state.world);
     }
 }
 
-impl<S: X11Selection> Dispatch<WlRegion, client::wl_region::WlRegion> for InnerServerState<S> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegionOp {
+    Add {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    Subtract {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+}
+
+struct RegionData {
+    raw: client::wl_region::WlRegion,
+    ops: std::sync::Mutex<RegionOps>,
+}
+
+// Detailed alpha masks can span thousands of scanlines. Keep a per-region
+// budget, but do not silently forward a prefix that may omit later holes.
+const MAX_REGION_OPS: usize = 65_536;
+
+#[derive(Default)]
+struct RegionOps {
+    snapshot: Arc<Vec<RegionOp>>,
+    overflow: bool,
+}
+
+impl RegionOps {
+    fn push(&mut self, op: RegionOp) {
+        if self.overflow {
+            return;
+        }
+        if self.snapshot.len() == MAX_REGION_OPS {
+            warn!("region exceeds {MAX_REGION_OPS} operations; using an empty input region");
+            self.overflow = true;
+            self.snapshot = Arc::default();
+            return;
+        }
+        Arc::make_mut(&mut self.snapshot).push(op);
+    }
+}
+
+#[test]
+fn input_region_budget_keeps_large_shapes_and_never_forwards_a_partial_mask() {
+    let mut ops = RegionOps::default();
+    let limit = 65_536;
+    let row = |y| RegionOp::Add {
+        x: y % 2,
+        y,
+        width: 1,
+        height: 1,
+    };
+    for i in 0..limit {
+        ops.push(row(i));
+    }
+    let previous = ops.snapshot.clone();
+    assert_eq!(previous[4096], row(4096));
+    assert_eq!(previous.len(), 65_536);
+    ops.push(RegionOp::Subtract {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    });
+    ops.push(row(2));
+    assert!(ops.overflow);
+    assert!(ops.snapshot.is_empty());
+    assert_eq!(previous.len(), 65_536);
+}
+
+fn region_ops(region: &WlRegion) -> Arc<Vec<RegionOp>> {
+    region
+        .data::<RegionData>()
+        .unwrap()
+        .ops
+        .lock()
+        .unwrap()
+        .snapshot
+        .clone()
+}
+
+// The compositor copies a region on receipt of the request.
+struct ClientRegion(client::wl_region::WlRegion);
+
+impl Drop for ClientRegion {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
+fn scale_region(
+    compositor: &client::wl_compositor::WlCompositor,
+    qh: &QueueHandle<MyWorld>,
+    ops: &[RegionOp],
+    (sx, sy): (f64, f64),
+) -> ClientRegion {
+    let region = compositor.create_region(qh, ());
+    for &op in ops {
+        let (RegionOp::Add {
+            x,
+            y,
+            width,
+            height,
+        }
+        | RegionOp::Subtract {
+            x,
+            y,
+            width,
+            height,
+        }) = op;
+        let left = (x as f64 / sx).round() as i32;
+        let top = (y as f64 / sy).round() as i32;
+        let right = ((x as f64 + width as f64) / sx).round() as i32;
+        let bottom = ((y as f64 + height as f64) / sy).round() as i32;
+        let w = right.saturating_sub(left);
+        let h = bottom.saturating_sub(top);
+        if w > 0 && h > 0 {
+            match op {
+                RegionOp::Add { .. } => region.add(left, top, w, h),
+                RegionOp::Subtract { .. } => region.subtract(left, top, w, h),
+            }
+        }
+    }
+    ClientRegion(region)
+}
+
+struct ActiveInputRegion {
+    compositor: client::wl_compositor::WlCompositor,
+    qh: QueueHandle<MyWorld>,
+    ops: Arc<Vec<RegionOp>>,
+    applied_scale: Option<(f64, f64)>,
+}
+
+impl ActiveInputRegion {
+    fn apply(
+        &mut self,
+        world: &hecs::World,
+        entity: Entity,
+        surface: &client::wl_surface::WlSurface,
+    ) {
+        let scales = event::get_surface_input_scales(world, entity);
+        if self.applied_scale != Some(scales) {
+            let region = scale_region(&self.compositor, &self.qh, &self.ops, scales);
+            surface.set_input_region(Some(&region.0));
+            self.applied_scale = Some(scales);
+        }
+    }
+}
+
+pub(super) fn refresh_input_region(world: &hecs::World, entity: Entity) {
+    if let Ok(mut active) = world.get::<&mut ActiveInputRegion>(entity)
+        && let Ok(surface) = world.get::<&client::wl_surface::WlSurface>(entity)
+    {
+        active.apply(world, entity, &surface);
+    }
+}
+
+impl<S: X11Selection> Dispatch<WlRegion, RegionData> for InnerServerState<S> {
     fn request(
         _: &mut Self,
         _: &wayland_server::Client,
         _: &WlRegion,
         request: <WlRegion as Resource>::Request,
-        client: &client::wl_region::WlRegion,
+        data: &RegionData,
         _: &DisplayHandle,
         _: &mut wayland_server::DataInit<'_, Self>,
     ) {
-        macros::simple_event_shunt! {
-            client, request: wl_region::Request => [
-                Add { x, y, width, height },
-                Subtract { x, y, width, height },
-                Destroy
-            ]
-        }
+        let op = match request {
+            wl_region::Request::Add {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                data.raw.add(x, y, width, height);
+                RegionOp::Add {
+                    x,
+                    y,
+                    width,
+                    height,
+                }
+            }
+            wl_region::Request::Subtract {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                data.raw.subtract(x, y, width, height);
+                RegionOp::Subtract {
+                    x,
+                    y,
+                    width,
+                    height,
+                }
+            }
+            wl_region::Request::Destroy => {
+                data.raw.destroy();
+                return;
+            }
+            _ => return,
+        };
+        data.ops.lock().unwrap().push(op);
     }
 }
 
@@ -234,7 +601,8 @@ impl<S: X11Selection>
                         client,
                         server,
                         viewport,
-                        scale: SurfaceScaleFactor(state.current_scale),
+                        scale: SurfaceScaleFactor(state.global_scale),
+                        entered_outputs: event::EnteredOutputs::default(),
                     },
                 );
                 if let Some(f) = fractional {
@@ -242,8 +610,14 @@ impl<S: X11Selection>
                 }
             }
             Request::<WlCompositor>::CreateRegion { id } => {
-                let c_region = client.create_region(&state.qh, ());
-                data_init.init(id, c_region);
+                let raw = state.compositor.create_region(&state.qh, ());
+                data_init.init(
+                    id,
+                    RegionData {
+                        raw,
+                        ops: Default::default(),
+                    },
+                );
             }
             other => {
                 warn!("unhandled wlcompositor request: {other:?}");
@@ -303,7 +677,10 @@ impl<S: X11Selection> Dispatch<WlShmPool, client::wl_shm_pool::WlShmPool> for In
                     entity,
                 );
                 let server = data_init.init(id, entity);
-                state.world.spawn_at(entity, (client, server));
+                state.world.spawn_at(
+                    entity,
+                    (client, server, event::BufferSize { width, height }),
+                );
             }
             Request::<WlShmPool>::Resize { size } => {
                 c_pool.resize(size);
@@ -358,23 +735,38 @@ impl<S: X11Selection> Dispatch<WlPointer, Entity> for InnerServerState<S> {
                 hotspot_y,
                 surface,
             } => {
-                let c_pointer = state
+                let surface_entity: Option<Entity> = surface.and_then(|s| s.data().copied());
+                let hotspot = state.mark_cursor_surface(
+                    surface_entity,
+                    event::CursorOwner::Pointer(*entity),
+                    serial,
+                    hotspot_x,
+                    hotspot_y,
+                );
+                let sent = state
                     .world
-                    .get::<&client::wl_pointer::WlPointer>(*entity)
-                    .unwrap();
-
-                let c_surface = surface.and_then(|s| {
-                    let e = s.data().copied()?;
-                    Some(
-                        state
-                            .world
-                            .get::<&client::wl_surface::WlSurface>(e)
-                            .unwrap(),
+                    .get::<&PointerCursor>(*entity)
+                    .ok()
+                    .and_then(|cursor| cursor.sent);
+                state
+                    .world
+                    .insert_one(
+                        *entity,
+                        PointerCursor {
+                            serial,
+                            surface: surface_entity,
+                            hotspot,
+                            sent,
+                        },
                     )
-                });
-                c_pointer.set_cursor(serial, c_surface.as_deref(), hotspot_x, hotspot_y);
+                    .unwrap();
+                state.apply_pointer_cursor(*entity);
             }
             Request::<WlPointer>::Release => {
+                if let Ok(device) = state.world.remove_one::<WpCursorShapeDeviceV1>(*entity) {
+                    device.destroy();
+                }
+                let _ = state.world.remove_one::<PointerCursor>(*entity);
                 let (client, _) = state
                     .world
                     .remove::<(client::wl_pointer::WlPointer, WlPointer)>(*entity)
@@ -451,8 +843,15 @@ impl<S: X11Selection> Dispatch<WlSeat, Entity> for InnerServerState<S> {
                         .unwrap()
                         .get_pointer(&state.qh, *entity)
                 };
+                let shape_device = state
+                    .cursor_shape_manager
+                    .as_ref()
+                    .map(|manager| manager.get_pointer(&client, &state.qh, ()));
                 let server = data_init.init(id, *entity);
                 state.world.insert(*entity, (client, server)).unwrap();
+                if let Some(device) = shape_device {
+                    state.world.insert_one(*entity, device).unwrap();
+                }
             }
             Request::<WlSeat>::GetKeyboard { id } => {
                 let client = {
@@ -556,12 +955,16 @@ impl<S: X11Selection> Dispatch<WlOutput, Entity> for InnerServerState<S> {
     ) {
         match request {
             wayland_server::protocol::wl_output::Request::Release => {
-                state
+                state.detach_output(*entity);
+                let (client, _) = state
                     .world
-                    .get::<&client::wl_output::WlOutput>(*entity)
-                    .unwrap()
-                    .release();
-                todo!("handle wloutput destruction");
+                    .remove::<(client::wl_output::WlOutput, WlOutput)>(*entity)
+                    .unwrap();
+                client.release();
+                // xdg_output has its own destroy request and may outlive wl_output.
+                if state.world.get::<&XdgOutputClient>(*entity).is_err() {
+                    state.world.despawn(*entity).unwrap();
+                }
             }
             _ => warn!("unhandled output request {request:?}"),
         }
@@ -634,7 +1037,10 @@ impl<S: X11Selection>
                     entity,
                 );
                 let server = data_init.init(buffer_id, entity);
-                state.world.spawn_at(entity, (client, server));
+                state.world.spawn_at(
+                    entity,
+                    (client, server, event::BufferSize { width, height }),
+                );
             }
             Add {
                 fd,
@@ -842,9 +1248,12 @@ impl<S: X11Selection> Dispatch<XdgOutputServer, Entity> for InnerServerState<S> 
 
         let (client, _) = state
             .world
-            .query_one_mut::<(&XdgOutputClient, &XdgOutputServer)>(*entity)
+            .remove::<(XdgOutputClient, XdgOutputServer)>(*entity)
             .unwrap();
         client.destroy();
+        if state.world.get::<&WlOutput>(*entity).is_err() {
+            state.world.despawn(*entity).unwrap();
+        }
     }
 }
 
@@ -893,7 +1302,7 @@ impl<S: X11Selection> Dispatch<ConfinedPointerServer, Entity> for InnerServerSta
         simple_event_shunt! {
             client, request: cp::Request => [
                 SetRegion {
-                    |region| region.as_ref().map(|r| r.data().unwrap())
+                    |region| region.as_ref().map(|r| &r.data::<RegionData>().unwrap().raw)
                 },
                 Destroy
             ]
@@ -979,7 +1388,9 @@ impl<S: X11Selection>
                     client.confine_pointer(
                         &c_surface,
                         &c_ptr,
-                        region.as_ref().map(|r| r.data().unwrap()),
+                        region
+                            .as_ref()
+                            .map(|r| &r.data::<RegionData>().unwrap().raw),
                         convert_wenum(lifetime),
                         &state.qh,
                         entity,
@@ -1012,7 +1423,9 @@ impl<S: X11Selection>
                     client.lock_pointer(
                         &c_surface,
                         &c_ptr,
-                        region.as_ref().map(|r| r.data().unwrap()),
+                        region
+                            .as_ref()
+                            .map(|r| &r.data::<RegionData>().unwrap().raw),
                         convert_wenum(lifetime),
                         &state.qh,
                         entity,
@@ -1148,6 +1561,19 @@ impl<S: X11Selection> Dispatch<s_tablet::zwp_tablet_tool_v2::ZwpTabletToolV2, En
                 hotspot_y,
             } => {
                 let surf_key: Option<Entity> = surface.map(|s| s.data().copied().unwrap());
+                // Release the tool borrow so the surface can be marked as a cursor.
+                drop(client);
+                let (hotspot_x, hotspot_y) = state.mark_cursor_surface(
+                    surf_key,
+                    event::CursorOwner::TabletTool(*entity),
+                    serial,
+                    hotspot_x,
+                    hotspot_y,
+                );
+                let client = state
+                    .world
+                    .get::<&c_tablet::zwp_tablet_tool_v2::ZwpTabletToolV2>(*entity)
+                    .unwrap();
                 let c_surface = surf_key.map(|key| {
                     state
                         .world
@@ -1478,6 +1904,7 @@ impl<S: X11Selection> GlobalDispatch<WlOutput, Global> for InnerServerState<S> {
                 server,
                 client,
                 event::OutputScaleFactor::Output(1),
+                event::TrueOutputScaleFactor(event::OutputScaleFactor::Output(1)),
                 event::OutputDimensions::default(),
                 GlobalName(data.name),
             ),
@@ -1573,6 +2000,7 @@ impl<S: X11Selection> Dispatch<XwaylandSurfaceV1, Entity> for InnerServerState<S
                     let mut builder = hecs::EntityBuilder::new();
                     builder.add_bundle(bundle);
                     state.world.insert(*entity, builder.build()).unwrap();
+                    let _ = state.world.despawn(win_entity);
                     state.world.remove_one::<SurfaceSerial>(*entity).unwrap();
                     let data = state.world.entity(*entity).unwrap();
                     let win = data.get::<&x::Window>().as_deref().copied().unwrap();

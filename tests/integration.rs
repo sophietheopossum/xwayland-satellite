@@ -18,11 +18,12 @@ use wayland_server::Resource;
 use wayland_server::protocol::{wl_output, wl_pointer};
 use xcb::{Xid, x};
 use xwayland_satellite as xwls;
-use xwayland_satellite::xstate::{MoveResizeDirection, WmSizeHintsFlags, WmState};
+use xwayland_satellite::xstate::{MoveResizeDirection, SetState, WmSizeHintsFlags, WmState};
 use xwls::timespec_from_millis;
 
 #[derive(Default)]
 struct TestDataInner {
+    compositor_scaling: bool,
     server_created: AtomicBool,
     server_connected: AtomicBool,
     display: Mutex<Option<String>>,
@@ -35,8 +36,9 @@ struct TestDataInner {
 struct TestData(Arc<TestDataInner>);
 
 impl TestData {
-    fn new(server: UnixStream, quit_rx: UnixStream) -> Self {
+    fn new(server: UnixStream, quit_rx: UnixStream, compositor_scaling: bool) -> Self {
         Self(Arc::new(TestDataInner {
+            compositor_scaling,
             server: Mutex::new(server.into()),
             quit_rx: Mutex::new(Some(quit_rx)),
             ..Default::default()
@@ -52,6 +54,10 @@ impl std::ops::Deref for TestData {
 }
 
 impl xwls::RunData for TestData {
+    fn compositor_scaling(&self) -> bool {
+        self.compositor_scaling
+    }
+
     fn created_server(&self) {
         self.server_created.store(true, Ordering::Relaxed);
     }
@@ -123,6 +129,13 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new_preset(pre_connect: impl FnOnce(&mut testwl::Server)) -> Self {
+        Self::new_with_scaling(false, pre_connect)
+    }
+
+    fn new_with_scaling(
+        compositor_scaling: bool,
+        pre_connect: impl FnOnce(&mut testwl::Server),
+    ) -> Self {
         static INIT: Once = Once::new();
         INIT.call_once(|| {
             pretty_env_logger::formatted_timed_builder()
@@ -138,7 +151,7 @@ impl Fixture {
         let mut testwl = testwl::Server::new(false);
         pre_connect(&mut testwl);
         testwl.connect(a);
-        let our_data = TestData::new(b, quit_rx);
+        let our_data = TestData::new(b, quit_rx, compositor_scaling);
         let data = our_data.clone();
         let thread = std::thread::spawn(move || xwls::main(data));
 
@@ -208,6 +221,23 @@ impl Fixture {
         while poll(&mut pollfd, Some(&timeout)).unwrap() > 0 {
             self.testwl.dispatch();
             self.pollfd.clear_revents();
+        }
+    }
+
+    #[track_caller]
+    fn expect_primary_output(&mut self, conn: &Connection, expected: xcb::randr::Output) {
+        let start = Instant::now();
+        loop {
+            self.testwl.dispatch();
+            let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
+            if reply.output() == expected {
+                return;
+            }
+            if start.elapsed() >= Duration::from_secs(2) {
+                assert_eq!(reply.output(), expected);
+            }
+            let timeout = timespec_from_millis(5);
+            poll(&mut [self.pollfd.clone()], Some(&timeout)).unwrap();
         }
     }
 
@@ -343,6 +373,30 @@ impl Fixture {
         self.wait_and_dispatch();
         self.testwl.finalize_output(x, y)
     }
+
+    fn set_fractional_output_scale(&mut self, output: &wl_output::WlOutput, scale: f64) {
+        let physical = (1000.0 * scale) as i32;
+        output.mode(wl_output::Mode::Current, physical, physical, 60000);
+        output.scale(scale.ceil() as i32);
+        self.testwl
+            .get_xdg_output(output)
+            .unwrap()
+            .logical_size(1000, 1000);
+        output.done();
+        self.dispatch_until_quiet();
+    }
+
+    fn dispatch_until_quiet(&mut self) {
+        // An output-only DPI update can finish through X11 properties without
+        // producing another Wayland request while no surfaces are mapped.
+        self.testwl.dispatch();
+        let mut fds = [self.pollfd.clone()];
+        let timeout = timespec_from_millis(50);
+        while poll(&mut fds, Some(&timeout)).unwrap() > 0 {
+            self.testwl.dispatch();
+            self.pollfd.clear_revents();
+        }
+    }
 }
 
 xcb::atoms_struct! {
@@ -352,6 +406,9 @@ xcb::atoms_struct! {
         wm_delete_window => b"WM_DELETE_WINDOW",
         net_wm_state => b"_NET_WM_STATE",
         skip_taskbar => b"_NET_WM_STATE_SKIP_TASKBAR",
+        maximized_vert => b"_NET_WM_STATE_MAXIMIZED_VERT" only_if_exists = false,
+        maximized_horz => b"_NET_WM_STATE_MAXIMIZED_HORZ" only_if_exists = false,
+        wm_change_state => b"WM_CHANGE_STATE" only_if_exists = false,
         transient_for => b"WM_TRANSIENT_FOR",
         clipboard => b"CLIPBOARD",
         primary => b"PRIMARY",
@@ -1519,6 +1576,32 @@ fn incr_copy_from_wayland() {
     }
 }
 
+#[test]
+fn unplugging_an_entered_output_moves_the_x11_window() {
+    let mut f = Fixture::new_with_scaling(true, |_| {});
+    let mut connection = Connection::new(&f.display);
+    let left = f.create_output(0, 0);
+    let right = f.create_output(1000, 0);
+    f.wait_and_dispatch();
+    let window = connection.new_window(connection.root, 0, 0, 200, 200, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+    // Anchor on the right while the window also overlaps the left output.
+    f.testwl.move_surface_to_output(surface, &right);
+    f.testwl.add_surface_to_output(surface, &left);
+    f.wait_and_dispatch();
+
+    let geometry = || {
+        connection.get_reply(&x::GetGeometry {
+            drawable: x::Drawable::Window(window),
+        })
+    };
+    assert_eq!(geometry().x(), 1000);
+    // The global can vanish before the compositor sends wl_surface.leave.
+    f.testwl.remove_output(right);
+    f.wait_and_dispatch();
+    assert_eq!(geometry().x(), 0);
+}
+
 // TODO: this test doesn't actually match real behavior for some reason...
 #[test]
 fn different_output_position() {
@@ -1653,7 +1736,52 @@ fn close_window() {
     assert!(connection.poll_for_event().is_err());
 }
 
-// TODO: figure out if the sleeps in this test can be dealt with...
+#[test]
+fn primary_output_after_hotplug_name_change() {
+    check_hotplug_primary(false);
+}
+
+#[test]
+fn primary_output_when_enter_arrives_with_final_name() {
+    check_hotplug_primary(true);
+}
+
+fn check_hotplug_primary(enter_with_name: bool) {
+    let mut f = Fixture::new_preset(|testwl| testwl.new_output());
+    let mut conn = Connection::new(&f.display);
+    let window = conn.new_window(conn.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut conn, window);
+    f.testwl.defer_next_output_name();
+    let output = f.create_output(1000, 0);
+    if !enter_with_name {
+        f.testwl.move_surface_to_output(surface, &output);
+    }
+    f.wait_and_dispatch();
+
+    // RandR can first report a temporary XWAYLAND name for the new output.
+    output.name("DP-2".into());
+    output.done();
+    if enter_with_name {
+        f.testwl.move_surface_to_output(surface, &output);
+    }
+    f.wait_and_dispatch();
+    let resources = conn.get_reply(&xcb::randr::GetScreenResources { window: conn.root });
+    let renamed = resources
+        .outputs()
+        .iter()
+        .copied()
+        .find(|&output| {
+            let info = conn.get_reply(&xcb::randr::GetOutputInfo {
+                output,
+                config_timestamp: resources.config_timestamp(),
+            });
+            info.name() == b"DP-2"
+        })
+        .expect("Xwayland did not receive the new output name");
+
+    f.expect_primary_output(&conn, renamed);
+}
+
 #[test]
 fn primary_output() {
     let mut f = Fixture::new_preset(|testwl| {
@@ -1685,25 +1813,19 @@ fn primary_output() {
     let surface1 = f.map_as_toplevel(&mut conn, window1);
     f.testwl.move_surface_to_output(surface1, &wl_output1);
     let window2 = conn.new_window(conn.root, 0, 0, 20, 20, false);
-    std::thread::sleep(std::time::Duration::from_millis(10));
     let surface2 = f.map_as_toplevel(&mut conn, window2);
     f.testwl.move_surface_to_output(surface2, &wl_output2);
     assert_ne!(surface1, surface2);
     f.wait_and_dispatch();
 
     f.testwl.focus_toplevel(surface1);
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
-    assert_eq!(reply.output(), output1);
+    f.expect_primary_output(&conn, output1);
 
     f.testwl.focus_toplevel(surface2);
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
-    assert_eq!(reply.output(), output2);
+    f.expect_primary_output(&conn, output2);
 
     let wl_output3 = f.create_output(24, 46);
     f.testwl.move_surface_to_output(surface2, &wl_output3);
-    std::thread::sleep(std::time::Duration::from_millis(10));
 
     let reply = conn.get_reply(&xcb::randr::GetScreenResources { window: conn.root });
     assert_eq!(reply.outputs().len(), 3);
@@ -1713,8 +1835,7 @@ fn primary_output() {
         .copied()
         .find(|o| ![output1, output2].contains(o))
         .unwrap();
-    let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
-    assert_eq!(reply.output(), output3);
+    f.expect_primary_output(&conn, output3);
 }
 
 #[test]
@@ -1940,6 +2061,66 @@ fn popup_done() {
         .expect("Couldn't get window attributes");
 
     assert_eq!(reply.map_state(), x::MapState::Unmapped);
+}
+
+/// A window that merely overlaps a second output must keep the anchor - and
+/// so the X11 position - it already had, and only re-anchor once it actually
+/// leaves the output it was anchored to.
+///
+/// Without this, every `wl_surface.enter` re-anchored the window and rewrote
+/// its X11 offset, so a transient overlap (a window straddling a boundary, a
+/// bounding box sweeping past during an animation) moved the window out from
+/// under the pointer: clicks land offset, and regions of the window stop
+/// responding.
+#[test]
+fn transient_output_overlap_keeps_anchor() {
+    let mut f = Fixture::new();
+    let output1 = f.create_output(0, 0);
+    let output2 = f.create_output(1000, 0);
+    let mut connection = Connection::new(&f.display);
+
+    let window = connection.new_window(connection.root, 0, 0, 200, 200, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+
+    let root_position = |connection: &Connection| {
+        let tree = connection.get_reply(&x::QueryTree { window });
+        let geo = connection.get_reply(&x::GetGeometry {
+            drawable: x::Drawable::Window(window),
+        });
+        let reply = connection.get_reply(&x::TranslateCoordinates {
+            src_window: tree.parent(),
+            dst_window: connection.root,
+            src_x: geo.x(),
+            src_y: geo.y(),
+        });
+        assert!(reply.same_screen());
+        (reply.dst_x(), reply.dst_y())
+    };
+
+    // Anchored to output1.
+    f.testwl.move_surface_to_output(surface, &output1);
+    f.wait_and_dispatch();
+    let anchored = root_position(&connection);
+
+    // Now also on output2, without leaving output1. The anchor is still
+    // valid, so nothing should move.
+    f.testwl.add_surface_to_output(surface, &output2);
+    f.wait_and_dispatch();
+    assert_eq!(
+        root_position(&connection),
+        anchored,
+        "window re-anchored to an output it had only transiently entered"
+    );
+
+    // Leaving output1 invalidates the anchor for real, so the window
+    // re-anchors to the output it is still on.
+    f.testwl.move_surface_to_output(surface, &output2);
+    f.wait_and_dispatch();
+    assert_eq!(
+        root_position(&connection),
+        (anchored.0 + 1000, anchored.1),
+        "window did not re-anchor after leaving the output it was anchored to"
+    );
 }
 
 #[test]
@@ -2235,6 +2416,94 @@ fn forced_1x_scale_consistent_x11_size() {
 }
 
 #[test]
+fn crossing_outputs_keeps_the_highest_dpi() {
+    let mut f = Fixture::new_with_scaling(true, |server| {
+        server.enable_xdg_output_manager();
+        server.enable_fractional_scale();
+    });
+    let mut connection = Connection::new(&f.display);
+    let mut output = |x, scale| {
+        let output = f.create_output(x, 0);
+        let xdg = f.testwl.get_xdg_output(&output).unwrap();
+        output.mode(wl_output::Mode::Current, 1600 * scale, 900 * scale, 60_000);
+        output.scale(scale);
+        xdg.logical_position(x, 0);
+        xdg.logical_size(1600, 900);
+        output.done();
+        f.wait_and_dispatch();
+        output
+    };
+    let low = output(0, 1);
+    let high = output(1600, 2);
+    let window = connection.new_window(connection.root, 0, 0, 200, 200, false);
+    let id = f.map_as_toplevel_with_scale(&mut connection, window, 2.0);
+    let fractional = f
+        .testwl
+        .get_surface_data(id)
+        .unwrap()
+        .fractional
+        .clone()
+        .unwrap();
+    fractional.preferred_scale(120);
+    f.testwl.move_surface_to_output(id, &low);
+    f.wait_and_dispatch();
+    let dpi = || connection.get_xsettings().data["Xft/DPI"].value;
+    assert_eq!(dpi(), 192 * 1024);
+
+    // A window can overlap the next output before its preferred scale changes.
+    f.testwl.add_surface_to_output(id, &high);
+    f.wait_and_dispatch();
+    assert_eq!(dpi(), 192 * 1024);
+    fractional.preferred_scale(240);
+    f.wait_and_dispatch();
+    fractional.preferred_scale(120);
+    f.testwl.move_surface_to_output(id, &low);
+    f.wait_and_dispatch();
+    assert_eq!(dpi(), 192 * 1024);
+    f.testwl.remove_output(high);
+    f.wait_and_dispatch();
+    assert_eq!(dpi(), 96 * 1024);
+}
+
+#[test]
+fn mixed_dpi_updates_existing_xdg_output_and_xsettings() {
+    let mut f = Fixture::new_with_scaling(true, |server| server.enable_xdg_output_manager());
+    let connection = Connection::new(&f.display);
+
+    // Hotplug a higher-DPI output to the right of an existing 1x output.
+    // The original output receives no further events from the host.
+    for (x, width, height) in [(0, 1600, 900), (1600, 2400, 1350)] {
+        let output = f.create_output(x, 0);
+        let xdg = f.testwl.get_xdg_output(&output).unwrap();
+        output.mode(wl_output::Mode::Current, width, height, 60_000);
+        xdg.logical_position(x, 0);
+        xdg.logical_size(1600, 900);
+        output.done();
+        f.wait_and_dispatch();
+    }
+
+    let settings = connection.get_xsettings();
+    assert_eq!(settings.data["Xft/DPI"].value, 144 * 1024);
+    let resources = connection.get_reply(&xcb::randr::GetScreenResources {
+        window: connection.root,
+    });
+    let mut rectangles = Vec::new();
+    for &output in resources.outputs() {
+        let info = connection.get_reply(&xcb::randr::GetOutputInfo {
+            output,
+            config_timestamp: resources.config_timestamp(),
+        });
+        let crtc = connection.get_reply(&xcb::randr::GetCrtcInfo {
+            crtc: info.crtc(),
+            config_timestamp: resources.config_timestamp(),
+        });
+        rectangles.push((crtc.x(), crtc.y(), crtc.width(), crtc.height()));
+    }
+    rectangles.sort_unstable();
+    assert_eq!(rectangles, [(0, 0, 2400, 1350), (2400, 0, 2400, 1350)]);
+}
+
+#[test]
 fn xsettings_scale() {
     let mut f = Fixture::new();
     let mut connection = Connection::new(&f.display);
@@ -2311,8 +2580,12 @@ fn xsettings_fractional_scale() {
     let reply = connection.await_property_notify();
     assert_eq!(reply.atom(), connection.atoms.xsettings_setting);
 
+    // Output DPI must reach XSETTINGS before any surface enters the monitor.
+    f.set_fractional_output_scale(&output, 1.5);
+    assert_eq!(connection.get_xsettings().data["Xft/DPI"].value, 144 * 1024);
+
     let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
-    let surface = f.map_as_toplevel(&mut connection, window);
+    let surface = f.map_as_toplevel_with_scale(&mut connection, window, 1.5);
 
     let data = f
         .testwl
@@ -2326,9 +2599,7 @@ fn xsettings_fractional_scale() {
     fractional.preferred_scale(180); // 1.5 scale
     f.testwl.move_surface_to_output(surface, &output);
 
-    f.testwl.dispatch();
-    let reply = connection.await_property_notify();
-    assert_eq!(reply.atom(), connection.atoms.xsettings_setting);
+    f.wait_and_dispatch();
     let settings = connection.get_xsettings();
 
     assert_eq!(
@@ -2344,9 +2615,15 @@ fn xsettings_fractional_scale() {
     let data = f.testwl.get_surface_data(surface).unwrap();
     let fractional = data.fractional.as_ref().unwrap();
     fractional.preferred_scale(300); // 2.5 scale
-    f.testwl.dispatch();
-    let reply = connection.await_property_notify();
-    assert_eq!(reply.atom(), connection.atoms.xsettings_setting);
+    f.wait_and_dispatch();
+
+    // Surface preferences size the viewport, not the global X11 settings.
+    let settings = connection.get_xsettings();
+    assert_eq!(settings.data["Xft/DPI"].value, 144 * 1024);
+    assert_eq!(settings.data["Gdk/WindowScalingFactor"].value, 1);
+    assert_eq!(settings.data["Gdk/UnscaledDPI"].value, 144 * 1024);
+
+    f.set_fractional_output_scale(&output, 2.5);
 
     let settings = connection.get_xsettings();
     assert_eq!(
@@ -2377,8 +2654,15 @@ fn resource_manager_scale() {
         b"Xcursor.theme:\tAdwaita\nXft.dpi:\t96\n",
     );
 
+    // Preserve unrelated resources while updating DPI without a mapped window.
+    f.set_fractional_output_scale(&output, 1.5);
+    assert_eq!(
+        connection.get_resource_manager(),
+        b"Xcursor.theme:\tAdwaita\nXft.dpi:\t144\n"
+    );
+
     let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
-    let surface = f.map_as_toplevel(&mut connection, window);
+    let surface = f.map_as_toplevel_with_scale(&mut connection, window, 1.5);
     let data = f.testwl.get_surface_data(surface).unwrap();
     let fractional = data.fractional.as_ref().unwrap();
 
@@ -2394,6 +2678,12 @@ fn resource_manager_scale() {
     let fractional = data.fractional.as_ref().unwrap();
     fractional.preferred_scale(300); // 2.5 scale
     f.wait_and_dispatch();
+    assert_eq!(
+        connection.get_resource_manager(),
+        b"Xcursor.theme:\tAdwaita\nXft.dpi:\t144\n"
+    );
+
+    f.set_fractional_output_scale(&output, 2.5);
     assert_eq!(
         connection.get_resource_manager(),
         b"Xcursor.theme:\tAdwaita\nXft.dpi:\t240\n"
@@ -2604,4 +2894,117 @@ fn focus_data_unmapped_window() {
     conn.map_window(win2);
     f.wait_and_dispatch();
     assert!(conn.is_alive());
+}
+
+/// EWMH lets clients leave the button field unspecified (0), which is what every
+/// Chromium/Electron app does when dragging its titlebar.
+#[test]
+fn client_init_move_unspecified_button() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+
+    let win_toplevel = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, win_toplevel);
+    connection.get_button_press_events(win_toplevel);
+    f.testwl.move_pointer_to(surface, 10., 10.);
+    let ptr = f.testwl.pointer();
+    ptr.motion(10, 10.0, 10.0);
+    ptr.frame();
+    ptr.button(10, 20, BTN_LEFT, wl_pointer::ButtonState::Pressed);
+    ptr.frame();
+    f.testwl.dispatch();
+    let press = connection.await_button_press();
+    assert_eq!(press.event(), win_toplevel);
+    assert_eq!(press.detail(), 1);
+
+    connection.send_client_message(&x::ClientMessageEvent::new(
+        win_toplevel,
+        connection.atoms.moveresize,
+        x::ClientMessageData::Data32([0, 0, MoveResizeDirection::Move.into(), 0, 0]),
+    ));
+
+    f.wait_and_dispatch();
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    assert!(data.moving);
+}
+
+#[test]
+fn client_maximize() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+
+    let win_toplevel = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, win_toplevel);
+
+    let set_maximized = |f: &mut Fixture, action: SetState| {
+        connection.send_client_message(&x::ClientMessageEvent::new(
+            win_toplevel,
+            connection.atoms.net_wm_state,
+            x::ClientMessageData::Data32([
+                action as u32,
+                connection.atoms.maximized_vert.resource_id(),
+                connection.atoms.maximized_horz.resource_id(),
+                0,
+                0,
+            ]),
+        ));
+        f.wait_and_dispatch();
+
+        let maximized = f
+            .testwl
+            .get_surface_data(surface)
+            .unwrap()
+            .toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized);
+
+        // The compositor's answer has to make it back onto _NET_WM_STATE, or the client
+        // will keep drawing itself (titlebar buttons included) as if it were unmaximized.
+        let reply = connection.get_reply(&x::GetProperty {
+            delete: false,
+            window: win_toplevel,
+            property: connection.atoms.net_wm_state,
+            r#type: x::ATOM_ATOM,
+            long_offset: 0,
+            long_length: 8,
+        });
+        let states = reply.value::<x::Atom>();
+        assert_eq!(
+            states.contains(&connection.atoms.maximized_vert),
+            maximized,
+            "_NET_WM_STATE ({states:?}) disagrees with the toplevel state"
+        );
+        assert_eq!(
+            states.contains(&connection.atoms.maximized_horz),
+            maximized,
+            "_NET_WM_STATE ({states:?}) disagrees with the toplevel state"
+        );
+
+        maximized
+    };
+
+    assert!(set_maximized(&mut f, SetState::Add));
+    assert!(!set_maximized(&mut f, SetState::Remove));
+    assert!(set_maximized(&mut f, SetState::Toggle));
+    assert!(!set_maximized(&mut f, SetState::Toggle));
+}
+
+#[test]
+fn client_minimize() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+
+    let win_toplevel = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, win_toplevel);
+    assert!(!f.testwl.get_surface_data(surface).unwrap().minimized);
+
+    // This is what XIconifyWindow sends.
+    connection.send_client_message(&x::ClientMessageEvent::new(
+        win_toplevel,
+        connection.atoms.wm_change_state,
+        x::ClientMessageData::Data32([WmState::Iconic as u32, 0, 0, 0, 0]),
+    ));
+
+    f.wait_and_dispatch();
+    assert!(f.testwl.get_surface_data(surface).unwrap().minimized);
 }
