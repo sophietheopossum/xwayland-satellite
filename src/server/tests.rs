@@ -1488,6 +1488,7 @@ fn activation_serial_only_for_same_process() {
             mapped: true,
             dims,
             fullscreen: false,
+            maximized: false,
         };
         f.register_window(window, data);
         f.satellite.new_window(window, false, dims, Some(pid));
