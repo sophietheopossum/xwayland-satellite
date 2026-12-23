@@ -265,7 +265,12 @@ impl SurfaceEvents {
 
                 let mut query = data.query::<(&x::Window, &mut WindowData)>();
                 if let Some((window, win_data)) = query.get() {
-                    win_data.update_output_offset(*window, offset, connection);
+                    win_data.update_output_offset(
+                        *window,
+                        offset,
+                        data.get::<&SurfaceRole>().as_deref(),
+                        connection,
+                    );
                     if state.last_focused_toplevel == Some(*window) {
                         let output = get_output_name(Some(&on_output), &state.world);
                         debug!("focused window changed outputs - resetting primary output");
@@ -350,11 +355,6 @@ impl SurfaceEvents {
         drop(xdg);
 
         if let Some(pending) = pending {
-            // Read the parent before taking a mutable WindowData borrow.
-            let parent = match data.get::<&SurfaceRole>().as_deref() {
-                Some(SurfaceRole::Popup(Some(popup))) => state.popup_parent_geometry(popup.parent),
-                _ => None,
-            };
             let mut query = data.query::<(
                 &SurfaceScaleFactor,
                 &x::Window,
@@ -364,13 +364,16 @@ impl SurfaceEvents {
             let (scale_factor, window, window_data, role) = query.get().unwrap();
 
             let window = *window;
-            let is_popup = matches!(role, SurfaceRole::Popup(_));
-            let (x, y, width, height) = if is_popup {
+            let (x, y, width, height) = if let SurfaceRole::Popup(Some(popup)) = role {
+                // Resolve positions after output and parent changes from this batch.
+                popup.position.configured = Some((pending.x, pending.y));
                 let dims = window_data.attrs.dims;
-                let (x, y) = parent.map_or((i32::from(dims.x), i32::from(dims.y)), |parent| {
-                    parent.configured_position(dims, scale_factor.0, pending.x, pending.y)
-                });
-                (x, y, dims.width, dims.height)
+                (
+                    i32::from(dims.x),
+                    i32::from(dims.y),
+                    dims.width,
+                    dims.height,
+                )
             } else {
                 let x = scaled_output_edge(i64::from(pending.x), scale_factor.0)
                     .saturating_add(window_data.output_offset.x);
@@ -1574,12 +1577,12 @@ pub(super) fn update_window_output_offsets(
     };
 
     let mut updated_windows: Vec<x::Window> = vec![];
-    let mut query = world.query::<(&x::Window, &mut WindowData, &OnOutput)>();
-    for (_, (window, data, _)) in query
+    let mut query = world.query::<(&x::Window, &mut WindowData, &OnOutput, Option<&SurfaceRole>)>();
+    for (_, (window, data, _, role)) in query
         .into_iter()
-        .filter(|(_, (_, _, on_output))| on_output.0 == output)
+        .filter(|(_, (_, _, on_output, _))| on_output.0 == output)
     {
-        data.update_output_offset(*window, new_offset, connection);
+        data.update_output_offset(*window, new_offset, role, connection);
         updated_windows.push(*window);
     }
     drop(query);
@@ -1588,21 +1591,16 @@ pub(super) fn update_window_output_offsets(
     // xdg parent is not necessarily (or even usually) WM_TRANSIENT_FOR.
     if !updated_windows.is_empty() {
         let mut popup_query = world
-            .query::<(
-                &x::Window,
-                &mut WindowData,
-                &mut SurfaceScaleFactor,
-                &SurfaceRole,
-            )>()
+            .query::<(&mut WindowData, &mut SurfaceScaleFactor, &SurfaceRole)>()
             .without::<&OnOutput>();
-        for (_, (window, data, scale, role)) in popup_query.iter() {
+        for (_, (data, scale, role)) in popup_query.iter() {
             let SurfaceRole::Popup(Some(popup)) = role else {
                 continue;
             };
             if !updated_windows.contains(&popup.parent) {
                 continue;
             }
-            data.update_output_offset(*window, new_offset, connection);
+            data.output_offset = new_offset;
             if let Ok(out_scale) = world.get::<&OutputScaleFactor>(output) {
                 scale.0 = out_scale.get();
             }

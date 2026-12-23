@@ -157,10 +157,18 @@ impl WindowData {
         &mut self,
         window: x::Window,
         offset: WindowOutputOffset,
+        role: Option<&SurfaceRole>,
         connection: &mut C,
     ) {
         log::trace!(target: "output_offset", "offset: {offset:?}");
         if offset == self.output_offset {
+            return;
+        }
+
+        // A popup can enter a different output from its parent. Keep the
+        // membership for scaling, but only the parent moves its X11 origin.
+        if matches!(role, Some(SurfaceRole::Popup(_))) {
+            self.output_offset = offset;
             return;
         }
 
@@ -252,15 +260,26 @@ struct PopupData {
     positioner: XdgPositioner,
     xdg: XdgSurfaceData,
     parent: x::Window,
+    position: PopupPosition,
+}
+
+#[derive(Debug, Copy, Clone)]
+struct PopupPosition {
+    // Preserve the exact X11 offsets when the compositor echoes a rounded request.
+    pixels: (i32, i32),
+    scale: f64,
+    // Logical offset from xdg_popup.configure, once xdg_surface.configure arrives.
+    configured: Option<(i32, i32)>,
 }
 
 struct PopupParentGeometry {
     dims: WindowDims,
+    scale: f64,
     titlebar_height: i32,
 }
 
 impl PopupParentGeometry {
-    fn new(dims: WindowDims, role: &SurfaceRole) -> Self {
+    fn new(dims: WindowDims, scale: f64, role: &SurfaceRole) -> Self {
         // The default xdg window geometry includes our negative-y titlebar
         // subsurface. X11 coordinates, on the other hand, start at the content.
         let titlebar_height = match role {
@@ -268,49 +287,69 @@ impl PopupParentGeometry {
                 .decoration
                 .satellite
                 .as_ref()
+                .filter(|d| d.will_draw_decorations(viewport_dimension(dims.width, scale)))
                 .map(|_| DecorationsDataSatellite::TITLEBAR_HEIGHT)
                 .unwrap_or(0),
             _ => 0,
         };
         Self {
             dims,
+            scale,
             titlebar_height,
         }
     }
 
-    fn offset(&self, dims: WindowDims, scale: f64) -> (i32, i32) {
+    fn position(
+        &self,
+        positioner: &XdgPositioner,
+        dims: WindowDims,
+        child_scale: f64,
+    ) -> PopupPosition {
         let x = i32::from(dims.x) - i32::from(self.dims.x);
         let y = i32::from(dims.y) - i32::from(self.dims.y);
-        (
-            (x as f64 / scale).round() as i32,
-            (y as f64 / scale).round() as i32 + self.titlebar_height,
-        )
+        let size = |n: u16, scale: f64| (f64::from(n) / scale).round().max(1.0) as i32;
+        positioner.set_offset(
+            (f64::from(x) / self.scale).round() as i32,
+            (f64::from(y) / self.scale).round() as i32 + self.titlebar_height,
+        );
+        positioner.set_size(
+            size(dims.width, child_scale),
+            size(dims.height, child_scale),
+        );
+        positioner.set_anchor_rect(
+            0,
+            0,
+            size(self.dims.width, self.scale),
+            size(self.dims.height, self.scale),
+        );
+        PopupPosition {
+            pixels: (x, y),
+            scale: self.scale,
+            configured: None,
+        }
     }
 
-    fn position(&self, positioner: &XdgPositioner, dims: WindowDims, scale: f64) {
-        let size = |n: u16| (f64::from(n) / scale).round().max(1.0) as i32;
-        let (x, y) = self.offset(dims, scale);
-        positioner.set_offset(x, y);
-        positioner.set_size(size(dims.width), size(dims.height));
-        positioner.set_anchor_rect(0, 0, size(self.dims.width), size(self.dims.height));
-    }
-
-    fn configured_position(&self, dims: WindowDims, scale: f64, x: i32, y: i32) -> (i32, i32) {
-        // Only SlideX/SlideY are enabled. Preserve the X11 pixel size and
-        // any unslid axis exactly, even if its logical offset was rounded.
-        let (requested_x, requested_y) = self.offset(dims, scale);
-        let axis = |requested, actual, parent: i16, original: i16, inset: i32| {
-            if requested == actual {
-                i32::from(original)
+    fn configured_position(&self, position: PopupPosition) -> Option<(i16, i16)> {
+        let (x, y) = position.configured?;
+        let axis = |parent: i16, actual: i32, inset: i32, pixels: i32| {
+            let logical = f64::from(actual) - f64::from(inset);
+            // SlideX and SlideY can change independently. An unslid axis
+            // keeps its exact pixel offset even as the parent moves.
+            let offset = if self.scale == position.scale
+                && logical == (f64::from(pixels) / self.scale).round()
+            {
+                pixels
             } else {
-                let position = f64::from(parent) + (f64::from(actual) - f64::from(inset)) * scale;
-                i32::from(position.round() as i16)
-            }
+                (logical * self.scale).round() as i32
+            };
+            i32::from(parent)
+                .saturating_add(offset)
+                .clamp(i16::MIN.into(), i16::MAX.into()) as i16
         };
-        (
-            axis(requested_x, x, self.dims.x, dims.x, 0),
-            axis(requested_y, y, self.dims.y, dims.y, self.titlebar_height),
-        )
+        Some((
+            axis(self.dims.x, x, 0, position.pixels.0),
+            axis(self.dims.y, y, self.titlebar_height, position.pixels.1),
+        ))
     }
 }
 
@@ -734,19 +773,6 @@ impl<C: XConnection> ServerState<C> {
             event.handle(target, self);
         }
 
-        let pending: Vec<_> = self
-            .world
-            .query_mut::<(&x::Window, &WindowData, &PendingWindowConfigure)>()
-            .into_iter()
-            .map(|(entity, (window, data, _))| (entity, *window, data.attrs.dims))
-            .collect();
-        for (entity, window, dims) in pending {
-            self.connection.set_window_dims(window, dims.into());
-            self.world
-                .remove_one::<PendingWindowConfigure>(entity)
-                .unwrap();
-        }
-
         if self.global_output_offset.x.owner.is_none()
             || self.global_output_offset.y.owner.is_none()
         {
@@ -775,6 +801,20 @@ impl<C: XConnection> ServerState<C> {
         }
 
         self.update_compositor_scaling_state();
+        self.sync_popup_coordinates();
+
+        let pending: Vec<_> = self
+            .world
+            .query_mut::<(&x::Window, &WindowData, &PendingWindowConfigure)>()
+            .into_iter()
+            .map(|(entity, (window, data, _))| (entity, *window, data.attrs.dims))
+            .collect();
+        for (entity, window, dims) in pending {
+            self.connection.set_window_dims(window, dims.into());
+            self.world
+                .remove_one::<PendingWindowConfigure>(entity)
+                .unwrap();
+        }
 
         {
             if let Some(FocusData {
@@ -933,6 +973,11 @@ impl<C: XConnection> ServerState<C> {
                     &self.inner.world,
                     &mut self.connection,
                 );
+                // Fractional preferences belong to individual surfaces. A popup
+                // can have a different scale from its parent on the same output.
+                if self.fractional_scale.is_some() {
+                    continue;
+                }
                 let Ok(output_scale) = self.world.get::<&OutputScaleFactor>(output) else {
                     continue;
                 };
@@ -1454,17 +1499,25 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             return;
         }
 
-        let mut query = data.query::<(&SurfaceRole, &SurfaceScaleFactor)>();
+        // A nested popup can share its parent's archetype. Read the parent
+        // before borrowing the child's role mutably.
+        let parent = match data.get::<&SurfaceRole>().as_deref() {
+            Some(SurfaceRole::Popup(Some(popup))) => self.popup_parent_geometry(popup.parent),
+            _ => None,
+        };
+        let mut query = data.query::<(&mut SurfaceRole, &SurfaceScaleFactor)>();
         let Some((role, scale_factor)) = query.get() else {
             return;
         };
 
         match role {
             SurfaceRole::Popup(Some(popup)) => {
-                let Some(parent) = self.popup_parent_geometry(popup.parent) else {
+                let Some(parent) = parent else {
+                    warn!("Not repositioning popup with a destroyed parent");
                     return;
                 };
-                parent.position(&popup.positioner, dims, scale_factor.0);
+                // Wait for the new configure before projecting the requested offset.
+                popup.position = parent.position(&popup.positioner, dims, scale_factor.0);
                 popup.popup.reposition(&popup.positioner, 0);
 
                 drop(query);
@@ -1605,7 +1658,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         }
     }
 
-    pub(crate) fn set_transient_for(&mut self, window: x::Window, parent: x::Window) {
+    pub(crate) fn set_transient_for(&mut self, window: x::Window, parent: Option<x::Window>) {
         let Some(mut win) = self
             .windows
             .get(&window)
@@ -1616,7 +1669,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             return;
         };
 
-        win.attrs.transient_for = Some(parent);
+        win.attrs.transient_for = parent;
     }
 
     pub(crate) fn activate_window(&mut self, window: x::Window) {
@@ -1781,6 +1834,67 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         }
     }
 
+    /// XDG popup parents must still have a live, configured role. In particular,
+    /// X11 group leaders, stale window IDs and the popup itself are not parents.
+    fn popup_parent(&self, window: x::Window, explicit: Option<x::Window>) -> Option<x::Window> {
+        let valid = |parent: x::Window| {
+            if parent == window {
+                return false;
+            }
+            let Some(entity) = self.windows.get(&parent).copied() else {
+                return false;
+            };
+            let Ok(mut query) = self
+                .world
+                .query_one::<(&WindowData, &SurfaceScaleFactor, &SurfaceRole)>(entity)
+            else {
+                return false;
+            };
+            let Some((data, _, role)) = query.get() else {
+                return false;
+            };
+            data.mapped
+                && role
+                    .xdg()
+                    .is_some_and(|xdg| xdg.configured && xdg.surface.is_alive())
+        };
+        if let Some(parent) = explicit.filter(|parent| valid(*parent)) {
+            return Some(parent);
+        }
+        // A utility may publish WM_TRANSIENT_FOR after mapping. A unique live
+        // toplevel in its X11 group is safer than an unrelated hovered app.
+        let group = self
+            .windows
+            .get(&window)
+            .and_then(|id| self.world.get::<&WindowData>(*id).ok())
+            .and_then(|data| data.attrs.group);
+        if let Some(group) = group {
+            let mut members = self.windows.iter().filter_map(|(parent, entity)| {
+                if !valid(*parent) {
+                    return None;
+                }
+                let mut query = self
+                    .world
+                    .query_one::<(&WindowData, &SurfaceRole)>(*entity)
+                    .ok()?;
+                let (data, role) = query.get()?;
+                (data.attrs.group == Some(group) && matches!(role, SurfaceRole::Toplevel(Some(_))))
+                    .then_some(*parent)
+            });
+            // A known group must not fall back to a different application.
+            // If several or no group toplevels are usable, leave this utility
+            // independent instead of guessing which main window owns it.
+            return match (members.next(), members.next()) {
+                (Some(parent), None) => Some(parent),
+                _ => None,
+            };
+        }
+        [self.last_hovered, self.last_focused_toplevel]
+            .into_iter()
+            .flatten()
+            .find(|parent| valid(*parent))
+    }
+
     /// Creates the appropriate xdg role (toplevel or popup) for the given window.
     /// Returns `true` if the created window is a toplevel.
     fn create_role_window(&mut self, window: x::Window, entity: Entity) -> bool {
@@ -1798,9 +1912,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
             xdg_surface = self.xdg_wm_base.get_xdg_surface(&surface, &self.qh, entity);
 
-            let mut window_data = data.get::<&mut WindowData>().unwrap();
+            let window_data = data.get::<&WindowData>().unwrap();
             if window_data.attrs.role.is_popup() {
-                popup_for = self.last_hovered.or(self.last_focused_toplevel);
+                popup_for = self.popup_parent(window, window_data.attrs.transient_for);
                 if popup_for.is_none() {
                     warn!(
                         "window for {:?} marked popup but no parent; making toplevel",
@@ -1822,10 +1936,11 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                         .any(|(_, dimensions)| {
                             dimensions.width == width as i32 && dimensions.height == height as i32
                         }));
-            if fullscreen {
-                popup_for = None;
-                window_data.attrs.fullscreen = true;
-            }
+        }
+
+        if fullscreen {
+            popup_for = None;
+            self.set_win_fullscreen(window, true);
         }
 
         let (role, is_toplevel) = if let Some(parent) = popup_for {
@@ -2010,11 +2125,60 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         data
     }
 
+    fn sync_popup_coordinates(&mut self) {
+        let mut remaining = self
+            .world
+            .query::<(&x::Window, &SurfaceRole)>()
+            .iter()
+            .filter_map(|(entity, (window, role))| {
+                let SurfaceRole::Popup(Some(popup)) = role else {
+                    return None;
+                };
+                Some((entity, *window, popup.parent, popup.position))
+            })
+            .collect::<Vec<_>>();
+        // A popup can parent another popup. Resolve parent frames before their
+        // descendants, independent of the ECS or output iteration order.
+        while !remaining.is_empty() {
+            let parents = remaining
+                .iter()
+                .map(|(_, window, _, _)| *window)
+                .collect::<HashSet<_>>();
+            let before = remaining.len();
+            remaining.retain(|(entity, _, parent, position)| {
+                if parents.contains(parent) {
+                    return true;
+                }
+                let Some((x, y)) = self
+                    .popup_parent_geometry(*parent)
+                    .and_then(|frame| frame.configured_position(*position))
+                else {
+                    return false;
+                };
+                let mut data = self.world.get::<&mut WindowData>(*entity).unwrap();
+                let dims = &mut data.attrs.dims;
+                if (dims.x, dims.y) != (x, y) {
+                    (dims.x, dims.y) = (x, y);
+                    drop(data);
+                    self.world
+                        .insert_one(*entity, PendingWindowConfigure)
+                        .unwrap();
+                }
+                false
+            });
+            if remaining.len() == before {
+                warn!("Cannot resolve cyclic popup coordinate parents");
+                break;
+            }
+        }
+    }
+
     fn popup_parent_geometry(&self, parent: x::Window) -> Option<PopupParentGeometry> {
         let id = *self.windows.get(&parent)?;
         let dims = self.world.get::<&WindowData>(id).ok()?.attrs.dims;
         let role = self.world.get::<&SurfaceRole>(id).ok()?;
-        Some(PopupParentGeometry::new(dims, &role))
+        let scale = self.world.get::<&SurfaceScaleFactor>(id).ok()?.0;
+        Some(PopupParentGeometry::new(dims, scale, &role))
     }
 
     fn create_popup(&mut self, entity: Entity, xdg: XdgSurface, parent: x::Window) -> PopupData {
@@ -2040,7 +2204,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             (
                 window.attrs.dims,
                 parent_scale.0,
-                PopupParentGeometry::new(parent_window.attrs.dims, parent_role),
+                PopupParentGeometry::new(parent_window.attrs.dims, parent_scale.0, parent_role),
                 parent_role.xdg().unwrap().surface.clone(),
                 *x_window,
             )
@@ -2055,7 +2219,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         );
 
         let positioner = self.xdg_wm_base.create_positioner(&self.qh, ());
-        parent_geometry.position(&positioner, window_dims, initial_scale);
+        let position = parent_geometry.position(&positioner, window_dims, initial_scale);
         positioner.set_anchor(Anchor::TopLeft);
         positioner.set_gravity(Gravity::BottomRight);
         positioner
@@ -2065,6 +2229,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         PopupData {
             popup,
             positioner,
+            position,
             xdg: XdgSurfaceData {
                 surface: xdg,
                 configured: false,

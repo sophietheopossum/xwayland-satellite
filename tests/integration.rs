@@ -395,6 +395,18 @@ impl Fixture {
         self.wait_and_dispatch();
         self.testwl.finalize_output(x, y)
     }
+
+    fn set_fractional_output_scale(&mut self, output: &wl_output::WlOutput, scale: f64) {
+        let physical = (1000.0 * scale) as i32;
+        output.mode(wl_output::Mode::Current, physical, physical, 60000);
+        output.scale(scale.ceil() as i32);
+        self.testwl
+            .get_xdg_output(output)
+            .unwrap()
+            .logical_size(1000, 1000);
+        output.done();
+        self.wait_and_dispatch();
+    }
 }
 
 xcb::atoms_struct! {
@@ -3739,4 +3751,44 @@ fn malformed_x11_targets_do_not_break_later_offers() {
     connection.send_selection_notify(&request);
     f.wait_and_dispatch();
     replace_x11_clipboard(&mut f);
+}
+
+#[test]
+fn popup_parent_frame_survives_mixed_output_enter() {
+    let mut f = Fixture::new_preset(|wl| wl.enable_fractional_scale());
+    f.testwl.enable_xdg_output_manager();
+    f.create_output(2160, 0);
+    let left = f.create_output(0, 720);
+    let right = f.create_output(3440, 720);
+    f.set_fractional_output_scale(&right, 1.5);
+    let mut conn = Connection::new(&f.display);
+    let root = conn.new_window(conn.root, 0, 0, 2961, 1852, false);
+    let root_id = f.map_as_toplevel(&mut conn, root);
+    f.testwl.move_surface_to_output(root_id, &left);
+    f.testwl
+        .get_surface_data(root_id)
+        .unwrap()
+        .fractional
+        .as_ref()
+        .unwrap()
+        .preferred_scale(180);
+    f.wait_and_dispatch();
+    let first = conn.new_window(conn.root, 241, 748, 800, 1412, true);
+    let first_id = f.map_as_popup(&mut conn, first);
+    f.testwl.move_surface_to_output(first_id, &right);
+    f.wait_and_dispatch();
+    let a = conn.get_reply(&x::GetGeometry {
+        drawable: x::Drawable::Window(first),
+    });
+    assert_eq!((a.x(), a.y(), a.width(), a.height()), (241, 748, 800, 1412));
+    let next_x = (a.x() as i32 + a.width() as i32).min(3440 - 800) as i16;
+    let second = conn.new_window(conn.root, next_x, 798, 800, 1317, true);
+    let second_id = f.map_as_popup(&mut conn, second);
+    f.testwl.move_surface_to_output(second_id, &right);
+    f.wait_and_dispatch();
+    let b = conn.get_reply(&x::GetGeometry {
+        drawable: x::Drawable::Window(second),
+    });
+    assert!((b.x() as i32 - a.x() as i32 - a.width() as i32).abs() <= 2);
+    assert_eq!(conn.get_xsettings().data["Xft/DPI"].value, 96 * 1024);
 }
