@@ -11,6 +11,7 @@ use std::sync::{
 };
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use testwl::SelectionKind::{Clipboard, Primary};
 use wayland_protocols::xdg::{
     decoration::zv1::server::zxdg_toplevel_decoration_v1, shell::server::xdg_toplevel,
 };
@@ -1787,8 +1788,8 @@ fn copy_from_x11() {
     // When requesting both primary and clipboard simultaneously, the first to be requested erases
     // its TARGETS (which is the correct behavior of a GetProperty request), but the second still
     // tried to use this data and would come up empty.
-    let primary_mimes = f.testwl.primary_source_mimes();
-    let clipboard_mimes = f.testwl.data_source_mimes();
+    let primary_mimes = f.testwl.source_mimes(Primary);
+    let clipboard_mimes = f.testwl.source_mimes(Clipboard);
     assert_eq!(
         primary_mimes.len(),
         mimes_truth.len(),
@@ -1830,8 +1831,8 @@ fn copy_from_x11() {
         true
     };
 
-    let clipboard_data = f.testwl.clipboard_paste_data(&mut send_data_for_mime);
-    let primary_data = f.testwl.primary_paste_data(&mut send_data_for_mime);
+    let clipboard_data = f.testwl.paste_data(Clipboard, &mut send_data_for_mime);
+    let primary_data = f.testwl.paste_data(Primary, &mut send_data_for_mime);
 
     for data in [primary_data, clipboard_data] {
         let mut found_mimes = Vec::new();
@@ -1860,6 +1861,55 @@ fn copy_from_x11() {
 }
 
 #[test]
+fn clear_bridged_selection() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    f.map_as_toplevel(&mut connection, window);
+
+    let contents = vec![testwl::PasteData {
+        mime_type: "text/plain".into(),
+        data: b"hello".to_vec(),
+    }];
+    let clipboard = connection.atoms.clipboard;
+    let primary = connection.atoms.primary;
+    let owner = connection.wm_window;
+    let wait_for_owner = |f: &mut Fixture, selection, expected| {
+        f.expect_x11(expected, || {
+            connection
+                .get_reply(&x::GetSelectionOwner { selection })
+                .owner()
+        });
+    };
+
+    f.testwl
+        .set_control_offer(Clipboard, Some(contents.clone()));
+    f.testwl.set_control_offer(Primary, Some(contents.clone()));
+    wait_for_owner(&mut f, clipboard, owner);
+    wait_for_owner(&mut f, primary, owner);
+    f.testwl.set_control_offer(Clipboard, None);
+    wait_for_owner(&mut f, clipboard, x::WINDOW_NONE);
+    wait_for_owner(&mut f, primary, owner);
+
+    f.testwl.set_control_offer(Clipboard, Some(contents));
+    wait_for_owner(&mut f, clipboard, owner);
+    // Queue a clear while the bridge cannot touch X, then give CLIPBOARD to an
+    // X client. Clearing PRIMARY afterwards confirms the bridge processed the
+    // preceding clipboard notification before we check who still owns it.
+    connection
+        .send_and_check_request(&x::GrabServer {})
+        .unwrap();
+    f.testwl.set_control_offer(Clipboard, None);
+    connection.set_selection_owner(window, clipboard);
+    connection
+        .send_and_check_request(&x::UngrabServer {})
+        .unwrap();
+    f.testwl.set_control_offer(Primary, None);
+    wait_for_owner(&mut f, primary, x::WINDOW_NONE);
+    connection.verify_clipboard_owner(window);
+}
+
+#[test]
 fn copy_from_wayland() {
     let mut f = Fixture::new();
     let mut connection = Connection::new(&f.display);
@@ -1869,8 +1919,12 @@ fn copy_from_wayland() {
     f.map_as_toplevel(&mut connection, window);
     let offer = vec![
         testwl::PasteData {
-            mime_type: "text/plain".into(),
+            mime_type: "text/plain;charset=utf-8".into(),
             data: b"boingloings".to_vec(),
+        },
+        testwl::PasteData {
+            mime_type: "UTF8_STRING".into(),
+            data: b"native X target".to_vec(),
         },
         testwl::PasteData {
             mime_type: "yah/hah".into(),
@@ -1878,7 +1932,7 @@ fn copy_from_wayland() {
         },
     ];
 
-    f.testwl.create_data_offer(offer.clone());
+    f.testwl.create_offer(Clipboard, offer.clone());
     connection.await_selection_owner_change();
     connection.verify_clipboard_owner(connection.wm_window);
     connection.get_selection_owner_change_events(false, window);
@@ -1915,7 +1969,7 @@ fn copy_from_wayland() {
         long_length: 10,
     });
     let targets: &[x::Atom] = reply.value();
-    assert_eq!(targets.len(), 3);
+    assert_eq!(targets.len(), offer.len() + 1);
     assert!(targets.contains(&connection.atoms.targets));
 
     for testwl::PasteData { mime_type, data } in offer {
@@ -1988,7 +2042,7 @@ fn check_incr_owner_change(before_read: bool, after_notify: bool) {
             .collect(),
     }];
 
-    f.testwl.create_data_offer(offer.clone());
+    f.testwl.create_offer(Clipboard, offer.clone());
     connection.await_selection_owner_change();
     connection.verify_clipboard_owner(connection.wm_window);
     connection.get_selection_owner_change_events(false, window);
@@ -2039,7 +2093,7 @@ fn check_incr_owner_change(before_read: bool, after_notify: bool) {
     assert_ne!(atom, x::ATOM_NONE);
     assert!(targets.contains(&atom));
 
-    let delayed = before_read.then(|| f.testwl.hold_next_clipboard_pipe());
+    let delayed = before_read.then(|| f.testwl.hold_next_offer_pipe());
     connection
         .send_and_check_request(&x::ConvertSelection {
             requestor: window,
@@ -2189,7 +2243,7 @@ fn bad_clipboard_data() {
     connection.send_selection_notify(&request);
 
     f.wait_and_dispatch();
-    let mut data = f.testwl.clipboard_paste_data(|_, _| {
+    let mut data = f.testwl.paste_data(Clipboard, |_, _| {
         let request = connection.await_selection_request();
         assert_eq!(request.target(), connection.atoms.mime2);
         // Don't actually set any data as requested - just report success
@@ -2433,7 +2487,7 @@ fn incr_copy_from_x11() {
         .take(3000)
         .collect();
     let mut it = data.chunks(500).enumerate();
-    let mut paste_data = f.testwl.clipboard_paste_data(|_, testwl| {
+    let mut paste_data = f.testwl.paste_data(Clipboard, |_, testwl| {
         if let Some(begin) = begin_incr.take() {
             destination_property = begin(&mut connection);
             testwl.dispatch();
@@ -2474,7 +2528,7 @@ fn incr_copy_from_x11() {
         }
     });
 
-    assert_eq!(f.testwl.data_source_mimes(), vec!["text/plain"]);
+    assert_eq!(f.testwl.source_mimes(Clipboard), vec!["text/plain"]);
     assert_eq!(paste_data.len(), 1);
     let paste_data = paste_data.swap_remove(0);
     assert_eq!(paste_data.mime_type, "text/plain");
@@ -2499,7 +2553,7 @@ fn wayland_then_x11_clipboard_owner() {
             data: vec![1, 2, 3, 2, 1],
         },
     ];
-    f.testwl.create_data_offer(offer.clone());
+    f.testwl.create_offer(Clipboard, offer.clone());
 
     connection.await_selection_owner_change();
     connection.verify_clipboard_owner(connection.wm_window);
@@ -2527,7 +2581,7 @@ fn fake_selection_targets() {
         mime_type: "text/plain;charset=utf-8".into(),
         data: data.to_vec(),
     }];
-    f.testwl.create_data_offer(offer.clone());
+    f.testwl.create_offer(Clipboard, offer.clone());
 
     connection.await_selection_owner_change();
     connection.verify_clipboard_owner(connection.wm_window);
@@ -3768,7 +3822,7 @@ fn check_rejected_wayland_clipboard(data: Vec<u8>, stall: bool) {
         data,
     }];
 
-    f.testwl.create_data_offer(offer);
+    f.testwl.create_offer(Clipboard, offer);
     connection.await_selection_owner_change();
     connection.verify_clipboard_owner(connection.wm_window);
     connection.get_selection_owner_change_events(false, window);
@@ -3787,7 +3841,7 @@ fn check_rejected_wayland_clipboard(data: Vec<u8>, stall: bool) {
         })
         .atom();
 
-    let delayed = stall.then(|| f.testwl.hold_next_clipboard_pipe());
+    let delayed = stall.then(|| f.testwl.hold_next_offer_pipe());
     connection
         .send_and_check_request(&x::ConvertSelection {
             requestor: window,
@@ -3846,7 +3900,7 @@ fn reusing_a_pending_clipboard_property_refuses_the_older_request() {
         data: b"superseded test payload".to_vec(),
     }];
 
-    f.testwl.create_data_offer(offer);
+    f.testwl.create_offer(Clipboard, offer);
     connection.await_selection_owner_change();
     connection.verify_clipboard_owner(connection.wm_window);
     connection.get_selection_owner_change_events(false, window);
@@ -3916,7 +3970,7 @@ fn obsolete_client_property_none() {
         data: b"obsolete client data".to_vec(),
     }];
 
-    f.testwl.create_data_offer(offer);
+    f.testwl.create_offer(Clipboard, offer);
     connection.await_selection_owner_change();
     connection.verify_clipboard_owner(connection.wm_window);
     connection.get_selection_owner_change_events(false, window);
@@ -3966,10 +4020,13 @@ fn clipboard_notifies_matching_requests_in_request_order() {
     let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
     f.map_as_toplevel(&mut connection, window);
     connection.get_selection_owner_change_events(true, window);
-    f.testwl.create_data_offer(vec![testwl::PasteData {
-        mime_type: "text/plain".into(),
-        data: b"second".to_vec(),
-    }]);
+    f.testwl.create_offer(
+        Clipboard,
+        vec![testwl::PasteData {
+            mime_type: "text/plain".into(),
+            data: b"second".to_vec(),
+        }],
+    );
     let time = connection.await_selection_owner_change().timestamp();
     connection.get_selection_owner_change_events(false, window);
     let intern = |name: &[u8]| {
@@ -3994,7 +4051,7 @@ fn clipboard_notifies_matching_requests_in_request_order() {
             })
             .unwrap();
     };
-    let held = f.testwl.hold_next_clipboard_pipe();
+    let held = f.testwl.hold_next_offer_pipe();
     request(first);
     f.wait_and_dispatch();
     let pipe = held.try_recv().expect("first conversion was not requested");
@@ -4045,7 +4102,7 @@ fn slow_wayland_clipboard_reader_does_not_block_window_configure() {
     use std::io::Read;
 
     let (mut f, mut connection, window, surface) = x11_clipboard();
-    let reader = f.testwl.request_clipboard_pipe("text/plain");
+    let reader = f.testwl.request_selection_pipe(Clipboard, "text/plain");
     let capacity = rustix::pipe::fcntl_setpipe_size(&reader, 4096).unwrap();
     let request = connection.await_selection_request();
     assert_eq!(request.target(), connection.atoms.mime1);
@@ -4095,9 +4152,9 @@ fn check_late_x11_clipboard_reply(data: bool) {
     use std::io::Read;
 
     let (mut f, mut connection, _, _) = x11_clipboard();
-    let first = f.testwl.request_clipboard_pipe("text/plain");
+    let first = f.testwl.request_selection_pipe(Clipboard, "text/plain");
     let old = connection.await_selection_request();
-    let second = f.testwl.request_clipboard_pipe("text/plain");
+    let second = f.testwl.request_selection_pipe(Clipboard, "text/plain");
 
     let mut fds = [PollFd::new(&first, PollFlags::IN)];
     assert_eq!(
@@ -4168,7 +4225,7 @@ fn replace_x11_clipboard(f: &mut Fixture) -> Connection {
     );
     replacement.send_selection_notify(&targets);
     f.wait_and_dispatch();
-    assert_eq!(f.testwl.data_source_mimes(), ["blah/blah"]);
+    assert_eq!(f.testwl.source_mimes(Clipboard), ["blah/blah"]);
     replacement
 }
 
@@ -4186,7 +4243,7 @@ fn check_buffered_x11_clipboard(wayland: bool) {
     use std::io::Read;
 
     let (mut f, mut connection, _, _) = x11_clipboard();
-    let reader = f.testwl.request_clipboard_pipe("text/plain");
+    let reader = f.testwl.request_selection_pipe(Clipboard, "text/plain");
     let capacity = rustix::pipe::fcntl_setpipe_size(&reader, 4096).unwrap();
     let request = connection.await_selection_request();
     let payload = vec![b'x'; capacity + 1];
@@ -4205,10 +4262,13 @@ fn check_buffered_x11_clipboard(wayland: bool) {
     assert!(fds[0].revents().contains(PollFlags::IN));
 
     let _replacement = if wayland {
-        f.testwl.create_data_offer(vec![testwl::PasteData {
-            mime_type: "text/plain".into(),
-            data: b"new".to_vec(),
-        }]);
+        f.testwl.create_offer(
+            Clipboard,
+            vec![testwl::PasteData {
+                mime_type: "text/plain".into(),
+                data: b"new".to_vec(),
+            }],
+        );
         f.wait_and_dispatch();
         connection.verify_clipboard_owner(connection.wm_window);
         None
@@ -4227,7 +4287,7 @@ fn start_x11_incr(
     f: &mut Fixture,
     connection: &mut Connection,
 ) -> (OwnedFd, x::SelectionRequestEvent) {
-    let reader = f.testwl.request_clipboard_pipe("text/plain");
+    let reader = f.testwl.request_selection_pipe(Clipboard, "text/plain");
     let request = connection.await_selection_request();
     let property = request.property();
     let requestor = request.requestor();
@@ -4251,7 +4311,7 @@ fn closed_reader_unblocks_next_x11_conversion_during_incr() {
 
     let (mut f, mut connection, _, _) = x11_clipboard();
     let (reader, previous) = start_x11_incr(&mut f, &mut connection);
-    let next = f.testwl.request_clipboard_pipe("text/plain");
+    let next = f.testwl.request_selection_pipe(Clipboard, "text/plain");
     drop(reader);
     assert_eq!(
         poll(
@@ -4312,9 +4372,9 @@ fn incr_x11_clipboard_survives_owner_change() {
 #[test]
 fn x11_owner_change_queued_behind_a_refusal() {
     let (mut f, mut connection, _, _) = x11_clipboard();
-    let first = f.testwl.request_clipboard_pipe("text/plain");
+    let first = f.testwl.request_selection_pipe(Clipboard, "text/plain");
     let request = connection.await_selection_request();
-    let second = f.testwl.request_clipboard_pipe("text/plain");
+    let second = f.testwl.request_selection_pipe(Clipboard, "text/plain");
     f.wait_and_dispatch();
     let mut replacement = Connection::new(&f.display);
     let new_owner = replacement.new_window(replacement.root, 0, 0, 20, 20, false);
@@ -4356,16 +4416,16 @@ fn queued_x11_clipboard_requests_do_not_follow_the_owner() {
     use std::io::Read;
 
     let (mut f, mut connection, _, _) = x11_clipboard();
-    let active = f.testwl.request_clipboard_pipe("text/plain");
+    let active = f.testwl.request_selection_pipe(Clipboard, "text/plain");
     let request = connection.await_selection_request();
-    let queued = f.testwl.request_clipboard_pipe("text/plain");
+    let queued = f.testwl.request_selection_pipe(Clipboard, "text/plain");
     f.wait_and_dispatch();
     let mut replacement = replace_x11_clipboard(&mut f);
     let mut fds = [PollFd::new(&queued, PollFlags::IN)];
     assert_eq!(poll(&mut fds, Some(&timespec_from_millis(500))).unwrap(), 1);
     assert!(fds[0].revents().contains(PollFlags::HUP));
 
-    let current = f.testwl.request_clipboard_pipe("blah/blah");
+    let current = f.testwl.request_selection_pipe(Clipboard, "blah/blah");
     connection.set_property(
         request.requestor(),
         request.target(),
@@ -4418,7 +4478,7 @@ fn x11_clipboard_offers_more_than_twenty_targets() {
     );
     connection.send_selection_notify(&request);
     f.wait_and_dispatch();
-    assert_eq!(f.testwl.data_source_mimes().len(), targets.len());
+    assert_eq!(f.testwl.source_mimes(Clipboard).len(), targets.len());
 }
 
 #[test]

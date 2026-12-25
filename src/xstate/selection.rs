@@ -1,6 +1,6 @@
 use super::{XState, get_atom_name};
 use crate::server::selection::{
-    Clipboard, ForeignSelection, MAX_CLIPBOARD_SIZE, Primary, SelectionType,
+    Clipboard, ForeignSelection, MAX_CLIPBOARD_SIZE, Primary, SelectionType, SelectionUpdate,
 };
 use crate::{RealServerState, X11Selection};
 use log::{debug, warn};
@@ -23,7 +23,6 @@ const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 struct SelectionTargetId {
     name: String,
     target: x::Atom,
-    source: Option<String>,
 }
 
 struct PipeChunk {
@@ -300,7 +299,7 @@ struct WaylandIncrInfo {
 }
 
 struct WaylandSelection<T: SelectionType> {
-    mimes: Vec<SelectionTargetId>,
+    targets: Vec<(x::Atom, String)>,
     inner: ForeignSelection<T>,
 }
 
@@ -456,14 +455,19 @@ impl<T: SelectionType> SelectionData<T> {
         true
     }
 
-    fn set_from_wayland(
+    fn update_from_wayland(
         &mut self,
         connection: &xcb::Connection,
         wm_window: x::Window,
-        selection: ForeignSelection<T>,
+        update: SelectionUpdate<ForeignSelection<T>>,
     ) {
-        let mut mimes = Vec::new();
-        let mut offer = |name: &str, source: Option<String>| {
+        let SelectionUpdate::Set(selection) = update else {
+            self.clear_wayland_owner(connection, wm_window);
+            return;
+        };
+
+        let mut targets = Vec::new();
+        let mut offer = |name: &str, mime: &str| {
             if name.is_empty() || name.len() > u16::MAX as usize {
                 return;
             }
@@ -471,29 +475,51 @@ impl<T: SelectionType> SelectionData<T> {
                 only_if_exists: false,
                 name: name.as_bytes(),
             })) {
-                Ok(reply) => mimes.push(SelectionTargetId {
-                    name: name.to_owned(),
-                    target: reply.atom(),
-                    source,
-                }),
+                Ok(reply) => targets.push((reply.atom(), mime.to_owned())),
                 Err(error) => warn!("Could not intern selection target: {error}"),
             }
         };
         for mime in &selection.mime_types {
-            offer(mime, None);
+            offer(mime, mime);
         }
+        const UTF8_MIME: &str = "text/plain;charset=utf-8";
         let has_mime = |name| selection.mime_types.iter().any(|mime| mime == name);
-        if has_mime("text/plain;charset=utf-8") && !has_mime("UTF8_STRING") {
-            offer("UTF8_STRING", Some("text/plain;charset=utf-8".into()));
+        if has_mime(UTF8_MIME) && !has_mime("UTF8_STRING") {
+            offer("UTF8_STRING", UTF8_MIME);
         }
         if self.set_owner(connection, wm_window) {
             self.selection_clear();
             self.current_selection = Some(CurrentSelection::Wayland(WaylandSelection {
-                mimes,
+                targets,
                 inner: selection,
             }));
-            debug!("{} set from Wayland", get_atom_name(connection, self.atom));
+            debug!("{:?} set from Wayland", T::KIND);
         }
+    }
+
+    fn clear_wayland_owner(&mut self, connection: &xcb::Connection, wm_window: x::Window) {
+        if !matches!(self.current_selection, Some(CurrentSelection::Wayland(_))) {
+            return;
+        }
+        self.selection_clear();
+        // An X client may have claimed ownership since we last dispatched XFixes.
+        // Make the ownership check and release atomic with respect to other clients.
+        connection.send_request(&x::GrabServer {});
+        match connection.wait_for_reply(connection.send_request(&x::GetSelectionOwner {
+            selection: self.atom,
+        })) {
+            Ok(reply) if reply.owner() == wm_window => {
+                connection.send_request(&x::SetSelectionOwner {
+                    owner: x::WINDOW_NONE,
+                    selection: self.atom,
+                    time: x::CURRENT_TIME,
+                });
+            }
+            Err(error) => warn!("Could not query selection owner: {error:?}"),
+            _ => {}
+        }
+        connection.send_request(&x::UngrabServer {});
+        let _ = connection.flush();
     }
 }
 
@@ -620,11 +646,7 @@ impl<T: SelectionType> SelectionDataImpl for SelectionData<T> {
                 if name.is_empty() || name.contains('\0') {
                     return None;
                 }
-                Some(SelectionTargetId {
-                    name,
-                    target,
-                    source: None,
-                })
+                Some(SelectionTargetId { name, target })
             })
             .collect();
         if mimes.is_empty() {
@@ -650,7 +672,7 @@ impl<T: SelectionType> SelectionDataImpl for SelectionData<T> {
         atoms: &super::Atoms,
         request: &x::SelectionRequestEvent,
     ) -> RequestResult {
-        let Some(CurrentSelection::Wayland(WaylandSelection { mimes, inner })) =
+        let Some(CurrentSelection::Wayland(WaylandSelection { targets, inner })) =
             &mut self.current_selection
         else {
             warn!("Got selection request, but we don't seem to be the selection owner");
@@ -659,14 +681,13 @@ impl<T: SelectionType> SelectionDataImpl for SelectionData<T> {
 
         let req_target = request.target();
         if req_target == atoms.targets {
-            let mut targets = Vec::with_capacity(mimes.len() + 1);
-            targets.push(atoms.targets);
-            for t in mimes.iter() {
-                if t.target != atoms.targets {
-                    targets.push(t.target);
+            let mut advertised = Vec::with_capacity(targets.len() + 1);
+            advertised.push(atoms.targets);
+            for &(atom, _) in targets.iter() {
+                if atom != atoms.targets {
+                    advertised.push(atom);
                 }
             }
-            let targets: Box<[x::Atom]> = targets.into_boxed_slice();
 
             let property = if request.property() == x::ATOM_NONE {
                 request.target()
@@ -679,7 +700,7 @@ impl<T: SelectionType> SelectionDataImpl for SelectionData<T> {
                 window: request.requestor(),
                 property,
                 r#type: x::ATOM_ATOM,
-                data: &targets,
+                data: &advertised,
             }) {
                 Ok(_) => RequestResult::Success,
                 Err(e) => {
@@ -688,7 +709,7 @@ impl<T: SelectionType> SelectionDataImpl for SelectionData<T> {
                 }
             }
         } else {
-            let Some(target) = mimes.iter().find(|t| t.target == req_target) else {
+            let Some((_, mime)) = targets.iter().find(|(atom, _)| *atom == req_target) else {
                 if log::log_enabled!(log::Level::Debug) {
                     let name = get_atom_name(connection, req_target);
                     debug!(
@@ -698,12 +719,7 @@ impl<T: SelectionType> SelectionDataImpl for SelectionData<T> {
                 return RequestResult::Refuse;
             };
 
-            let mime_name = target
-                .source
-                .as_ref()
-                .cloned()
-                .unwrap_or_else(|| target.name.clone());
-            match inner.receive_async(mime_name) {
+            match inner.receive_async(mime.clone()) {
                 Ok(pipe) => RequestResult::Async(pipe),
                 Err(e) => {
                     warn!("Failed to receive selection from Wayland: {e:?}");
@@ -750,18 +766,21 @@ impl SelectionState {
 }
 
 impl XState {
-    pub(crate) fn set_clipboard(&mut self, selection: ForeignSelection<Clipboard>) {
-        self.selection_state.clipboard.set_from_wayland(
+    pub(crate) fn set_clipboard(&mut self, update: SelectionUpdate<ForeignSelection<Clipboard>>) {
+        self.selection_state.clipboard.update_from_wayland(
             &self.connection,
             self.wm_window,
-            selection,
+            update,
         );
     }
 
-    pub(crate) fn set_primary_selection(&mut self, selection: ForeignSelection<Primary>) {
+    pub(crate) fn set_primary_selection(
+        &mut self,
+        update: SelectionUpdate<ForeignSelection<Primary>>,
+    ) {
         self.selection_state
             .primary
-            .set_from_wayland(&self.connection, self.wm_window, selection);
+            .update_from_wayland(&self.connection, self.wm_window, update);
     }
 
     pub(super) fn handle_selection_event(
