@@ -360,12 +360,11 @@ impl SurfaceEvents {
                 if let Some((window, win_data)) = query.get() {
                     if !anchor_is_valid
                         && anchor_window_to_output(
-                            &state.world,
+                            state,
                             *window,
                             win_data,
+                            data.get::<&SurfaceRole>().as_deref(),
                             output_entity,
-                            &state.global_output_offset,
-                            state.last_focused_toplevel,
                             connection,
                         )
                     {
@@ -424,12 +423,11 @@ impl SurfaceEvents {
                             let mut query = data.query::<(&x::Window, &mut WindowData)>();
                             if let Some((window, win_data)) = query.get() {
                                 anchor_window_to_output(
-                                    &state.world,
+                                    state,
                                     *window,
                                     win_data,
+                                    data.get::<&SurfaceRole>().as_deref(),
                                     next_output,
-                                    &state.global_output_offset,
-                                    state.last_focused_toplevel,
                                     connection,
                                 );
                             }
@@ -473,11 +471,6 @@ impl SurfaceEvents {
         drop(xdg);
 
         if let Some(pending) = pending {
-            // Read the parent before taking a mutable WindowData borrow.
-            let parent = match data.get::<&SurfaceRole>().as_deref() {
-                Some(SurfaceRole::Popup(Some(popup))) => state.popup_parent_geometry(popup.parent),
-                _ => None,
-            };
             let mut query = data.query::<(
                 &SurfaceScaleFactor,
                 &x::Window,
@@ -487,13 +480,16 @@ impl SurfaceEvents {
             let (scale_factor, window, window_data, role) = query.get().unwrap();
 
             let window = *window;
-            let is_popup = matches!(role, SurfaceRole::Popup(_));
-            let (x, y, width, height) = if is_popup {
+            let (x, y, width, height) = if let SurfaceRole::Popup(Some(popup)) = role {
+                // Resolve positions after output and parent changes from this batch.
+                popup.position.configured = Some((pending.x, pending.y));
                 let dims = window_data.attrs.dims;
-                let (x, y) = parent.map_or((i32::from(dims.x), i32::from(dims.y)), |parent| {
-                    parent.configured_position(dims, scale_factor.0, pending.x, pending.y)
-                });
-                (x, y, dims.width, dims.height)
+                (
+                    i32::from(dims.x),
+                    i32::from(dims.y),
+                    dims.width,
+                    dims.height,
+                )
             } else {
                 let x = scaled_output_edge(i64::from(pending.x), scale_factor.0)
                     .saturating_add(window_data.output_offset.x);
@@ -588,10 +584,18 @@ impl SurfaceEvents {
 
                 let mut role = data.get::<&mut SurfaceRole>().unwrap();
                 if let SurfaceRole::Toplevel(Some(toplevel)) = &mut *role {
+                    let Some(mut window_data) = data.get::<&mut WindowData>() else {
+                        return;
+                    };
+                    let attrs = &mut window_data.attrs;
+                    let first = !toplevel.xdg.configured;
+                    let (states, _) = states.as_chunks::<4>();
+                    let has_state = |state: xdg_toplevel::State| {
+                        states.contains(&u32::from(state).to_ne_bytes())
+                    };
                     let prev_fs = toplevel.fullscreen;
-                    toplevel.fullscreen =
-                        states.contains(&(u32::from(xdg_toplevel::State::Fullscreen) as u8));
-                    if toplevel.fullscreen != prev_fs {
+                    toplevel.fullscreen = has_state(xdg_toplevel::State::Fullscreen);
+                    if toplevel.fullscreen != prev_fs || (first && attrs.fullscreen) {
                         state.connection.set_fullscreen(
                             *data.get::<&x::Window>().unwrap(),
                             toplevel.fullscreen,
@@ -601,14 +605,16 @@ impl SurfaceEvents {
                         }
                     }
 
+                    attrs.fullscreen = toplevel.fullscreen;
+
                     let prev_max = toplevel.maximized;
-                    toplevel.maximized =
-                        states.contains(&(u32::from(xdg_toplevel::State::Maximized) as u8));
-                    if toplevel.maximized != prev_max {
+                    toplevel.maximized = has_state(xdg_toplevel::State::Maximized);
+                    if toplevel.maximized != prev_max || (first && attrs.maximized) {
                         state
                             .connection
                             .set_maximized(*data.get::<&x::Window>().unwrap(), toplevel.maximized);
                     }
+                    attrs.maximized = toplevel.maximized;
                 };
 
                 role.xdg_mut().unwrap().pending = Some(PendingSurfaceState {
@@ -621,7 +627,6 @@ impl SurfaceEvents {
                 let window = *data.get::<&x::Window>().unwrap();
                 state.close_x_window(window);
             }
-            // TODO: support capabilities (minimize, maximize, etc)
             xdg_toplevel::Event::WmCapabilities { .. } => {}
             xdg_toplevel::Event::ConfigureBounds { .. } => {}
             ref other => warn!("unhandled xdgtoplevel event: {other:?}"),
@@ -658,7 +663,8 @@ impl SurfaceEvents {
 
                 if first_configure {
                     let window_data = data.get::<&WindowData>().unwrap();
-                    if window_data.attrs.require_wm_focus() {
+                    // Moving focus off the parent dismisses Chromium and Steam menus.
+                    if window_data.attrs.require_wm_focus() && !window_data.attrs.is_menu {
                         let window = *data.get::<&x::Window>().unwrap();
                         state.inner.to_focus = Some(FocusData {
                             window,
@@ -675,7 +681,7 @@ impl SurfaceEvents {
                 debug!("xdg_popup::PopupDone received for {window:?}");
                 state.connection.unmap_window(window);
             }
-            other => todo!("{other:?}"),
+            other => warn!("unhandled xdg popup event: {other:?}"),
         }
     }
 }
@@ -1099,10 +1105,12 @@ impl Event for client::wl_keyboard::Event {
                 let mut query = surface.data().copied().and_then(|key| {
                     state
                         .world
-                        .query_one::<(&x::Window, &WlSurface, Option<&OnOutput>)>(key)
+                        .query_one::<(&x::Window, &WindowData, &WlSurface, Option<&OnOutput>)>(key)
                         .ok()
                 });
-                let Some((window, surface, output)) = query.as_mut().and_then(|q| q.get()) else {
+                let Some((window, window_data, surface, output)) =
+                    query.as_mut().and_then(|q| q.get())
+                else {
                     return;
                 };
                 state.last_kb_serial = Some((
@@ -1113,13 +1121,11 @@ impl Event for client::wl_keyboard::Event {
                     serial,
                 ));
                 let output_name = get_output_name(output, &state.world);
-                let window_data = data.get::<&WindowData>();
-                let has_take_focus = window_data.as_ref().is_some_and(|d| d.attrs.has_take_focus);
                 state.to_focus = Some(FocusData {
                     window: *window,
                     output_name,
                     is_popup: false,
-                    has_take_focus,
+                    has_take_focus: window_data.attrs.has_take_focus,
                 });
                 keyboard.enter(serial, surface, keys);
             }
@@ -1180,8 +1186,57 @@ impl Event for client::wl_keyboard::Event {
     }
 }
 
+// Touch points are independent of the seat's pointer focus and of one another.
+pub(super) struct TouchFocus {
+    seat: client::wl_seat::WlSeat,
+    surfaces: HashMap<i32, Entity>,
+    frame_pending: bool,
+}
+
+impl TouchFocus {
+    pub(super) fn new(seat: client::wl_seat::WlSeat) -> Self {
+        Self {
+            seat,
+            surfaces: HashMap::new(),
+            frame_pending: false,
+        }
+    }
+
+    fn cancel(&mut self, touch: &WlTouch) {
+        if !self.surfaces.is_empty() {
+            self.surfaces.clear();
+            self.frame_pending = false;
+            touch.cancel();
+        }
+    }
+
+    pub(super) fn surface_destroyed(&mut self, surface: Entity, touch: &WlTouch) {
+        // wl_touch.cancel ends the whole gesture, even if only one surface disappeared.
+        if self.surfaces.values().any(|&key| key == surface) {
+            self.cancel(touch);
+        }
+    }
+}
+
 impl Event for client::wl_touch::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
+        let world = &state.inner.world;
+        let Ok(mut query) = world.query_one::<(&WlTouch, &mut TouchFocus)>(target) else {
+            return;
+        };
+        let Some((touch, focus)) = query.get() else {
+            return;
+        };
+        let scales = |key| {
+            if state.inner.compositor_scaling {
+                get_surface_input_scales(world, key)
+            } else {
+                world
+                    .get::<&SurfaceScaleFactor>(key)
+                    .map(|s| (s.0, s.0))
+                    .unwrap_or((1.0, 1.0))
+            }
+        };
         match self {
             Self::Down {
                 serial,
@@ -1191,57 +1246,64 @@ impl Event for client::wl_touch::Event {
                 x,
                 y,
             } => {
-                let mut cmd = CommandBuffer::new();
-                {
-                    let connection = &mut state.connection;
-                    let world = &mut state.inner.world;
-                    let s_entity = surface.data().copied();
-                    let mut s_query = s_entity.and_then(|key| {
-                        world
-                            .query_one::<(&WlSurface, &SurfaceScaleFactor, &x::Window)>(key)
-                            .ok()
-                    });
-                    if let Some((s_surface, s_factor, window)) =
-                        s_query.as_mut().and_then(|q| q.get())
-                    {
-                        cmd.insert_one(target, *s_factor);
-                        connection.raise_to_top(*window);
-                        let touch = world.get::<&WlTouch>(target).unwrap();
-                        touch.down(serial, time, s_surface, id, x * s_factor.0, y * s_factor.0);
-                    } else if let Some(&DecorationMarker { parent }) = surface.data() {
-                        drop(s_query);
-                        let seat = {
-                            let seat =
-                                &*state.world.get::<&client::wl_seat::WlSeat>(target).unwrap();
-                            seat.clone()
-                        };
-                        decoration::handle_pointer_motion(state, parent, x, y);
-                        decoration::handle_pointer_click(state, parent, &seat, serial);
-                    }
+                if let Some(&key) = surface.data::<Entity>() {
+                    let Ok(mut surface_query) = world.query_one::<(&WlSurface, &x::Window)>(key)
+                    else {
+                        return;
+                    };
+                    let Some((s_surface, window)) = surface_query.get() else {
+                        return;
+                    };
+                    focus.surfaces.insert(id, key);
+                    state.connection.raise_to_top(*window);
+                    let (sx, sy) = scales(key);
+                    touch.down(serial, time, s_surface, id, x * sx, y * sy);
+                    focus.frame_pending = true;
+                } else if let Some(&DecorationMarker { parent }) = surface.data() {
+                    let seat = focus.seat.clone();
+                    drop(query);
+                    decoration::handle_pointer_motion(state, parent, x, y);
+                    decoration::handle_pointer_click(state, parent, &seat, serial);
                 }
-                cmd.run_on(&mut state.world);
             }
             Self::Motion { time, id, x, y } => {
-                let Ok((touch, scale)) = state
-                    .world
-                    .query_one_mut::<(&WlTouch, &SurfaceScaleFactor)>(target)
-                else {
+                let Some(&key) = focus.surfaces.get(&id) else {
                     return;
                 };
-                touch.motion(time, id, x * scale.0, y * scale.0);
+                if world.get::<&WlSurface>(key).is_err() {
+                    return;
+                }
+                let (sx, sy) = scales(key);
+                touch.motion(time, id, x * sx, y * sy);
+                focus.frame_pending = true;
             }
-            _ => {
-                let touch = state.world.get::<&WlTouch>(target).unwrap();
-                simple_event_shunt! {
-                    touch, self => [
-                        Up { serial, time, id },
-                        Frame,
-                        Cancel,
-                        Shape { id, major, minor },
-                        Orientation { id, orientation }
-                    ]
+            Self::Up { serial, time, id } => {
+                if focus.surfaces.remove(&id).is_some() {
+                    touch.up(serial, time, id);
+                    focus.frame_pending = true;
                 }
             }
+            Self::Cancel => focus.cancel(touch),
+            Self::Frame => {
+                if std::mem::take(&mut focus.frame_pending) {
+                    touch.frame();
+                }
+            }
+            Self::Shape { id, major, minor } => {
+                if let Some(&key) = focus.surfaces.get(&id)
+                    && let Ok(scale) = world.get::<&SurfaceScaleFactor>(key)
+                {
+                    touch.shape(id, major * scale.0, minor * scale.0);
+                    focus.frame_pending = true;
+                }
+            }
+            Self::Orientation { id, orientation } => {
+                if focus.surfaces.contains_key(&id) {
+                    touch.orientation(id, orientation);
+                    focus.frame_pending = true;
+                }
+            }
+            other => warn!("unhandled wl_touch event: {other:?}"),
         }
     }
 }
@@ -1560,21 +1622,21 @@ impl Default for OutputDimensions {
 /// primary output if the window is focused. Returns false if the output's
 /// dimensions aren't known yet (no anchoring possible).
 fn anchor_window_to_output<C: XConnection>(
-    world: &World,
+    state: &InnerServerState<impl X11Selection>,
     window: x::Window,
     win_data: &mut WindowData,
+    role: Option<&SurfaceRole>,
     output_entity: Entity,
-    global_output_offset: &GlobalOutputOffset,
-    last_focused_toplevel: Option<x::Window>,
     connection: &mut C,
 ) -> bool {
-    let Some(offset) = output_position(output_entity, global_output_offset, world) else {
+    let Some(offset) = output_position(output_entity, &state.global_output_offset, &state.world)
+    else {
         return false;
     };
-    win_data.update_output_offset(window, offset, connection);
-    if last_focused_toplevel == Some(window) {
+    win_data.update_output_offset(window, offset, role, connection);
+    if state.last_focused_toplevel == Some(window) {
         debug!("focused window changed outputs - resetting primary output");
-        let name = get_output_name(Some(&OnOutput(output_entity)), world);
+        let name = get_output_name(Some(&OnOutput(output_entity)), &state.world);
         connection.focus_window(window, name);
     }
     true
@@ -1665,12 +1727,12 @@ pub(super) fn update_window_output_offsets(
     };
 
     let mut updated_windows: Vec<x::Window> = vec![];
-    let mut query = world.query::<(&x::Window, &mut WindowData, &OnOutput)>();
-    for (_, (window, data, _)) in query
+    let mut query = world.query::<(&x::Window, &mut WindowData, &OnOutput, Option<&SurfaceRole>)>();
+    for (_, (window, data, _, role)) in query
         .into_iter()
-        .filter(|(_, (_, _, on_output))| on_output.0 == output)
+        .filter(|(_, (_, _, on_output, _))| on_output.0 == output)
     {
-        data.update_output_offset(*window, new_offset, connection);
+        data.update_output_offset(*window, new_offset, role, connection);
         updated_windows.push(*window);
     }
     drop(query);
@@ -1679,21 +1741,16 @@ pub(super) fn update_window_output_offsets(
     // xdg parent is not necessarily (or even usually) WM_TRANSIENT_FOR.
     if !updated_windows.is_empty() {
         let mut popup_query = world
-            .query::<(
-                &x::Window,
-                &mut WindowData,
-                &mut SurfaceScaleFactor,
-                &SurfaceRole,
-            )>()
+            .query::<(&mut WindowData, &mut SurfaceScaleFactor, &SurfaceRole)>()
             .without::<&OnOutput>();
-        for (_, (window, data, scale, role)) in popup_query.iter() {
+        for (_, (data, scale, role)) in popup_query.iter() {
             let SurfaceRole::Popup(Some(popup)) = role else {
                 continue;
             };
             if !updated_windows.contains(&popup.parent) {
                 continue;
             }
-            data.update_output_offset(*window, new_offset, connection);
+            data.output_offset = new_offset;
             if let Ok(out_scale) = world.get::<&OutputScaleFactor>(output) {
                 scale.0 = out_scale.get();
             }
@@ -1750,7 +1807,7 @@ pub(super) fn update_global_output_offset(
 }
 
 #[derive(Debug)]
-pub(crate) enum OutputEvent {
+pub(super) enum OutputEvent {
     Wl(client::wl_output::Event),
     Xdg(zxdg_output_v1::Event),
 }
@@ -2052,6 +2109,39 @@ impl Event for wl_drm::client::wl_drm::Event {
     }
 }
 
+impl Event for c_dmabuf::zwp_linux_buffer_params_v1::Event {
+    fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
+        let params = state
+            .world
+            .query_one_mut::<&mut DmabufParams>(target)
+            .unwrap();
+        params.pending = false;
+        if !params.server.is_alive() {
+            if let Self::Created { buffer } = self {
+                buffer.destroy();
+            }
+            params.client.destroy();
+            let _ = state.world.despawn(target);
+            return;
+        }
+        let server = params.server.clone();
+        match self {
+            Self::Created { buffer } => {
+                let Some((id, resource)) = from_client::<WlBuffer, _, _>(&buffer, &mut state.inner)
+                else {
+                    buffer.destroy();
+                    server.failed();
+                    return;
+                };
+                server.created(&resource);
+                state.world.spawn_at(id, (buffer, resource));
+            }
+            Self::Failed => server.failed(),
+            other => warn!("unhandled dmabuf params event: {other:?}"),
+        }
+    }
+}
+
 impl Event for c_dmabuf::zwp_linux_dmabuf_feedback_v1::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
         let server = state
@@ -2092,6 +2182,9 @@ impl Event for zwp_relative_pointer_v1::Event {
 
 impl Event for zwp_locked_pointer_v1::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
+        if matches!(self, Self::Unlocked) {
+            dispatch::deactivate_constraint(&mut state.world, target);
+        }
         let server = state.world.get::<&LockedPointerServer>(target).unwrap();
         simple_event_shunt! {
             server, self => [
@@ -2104,6 +2197,9 @@ impl Event for zwp_locked_pointer_v1::Event {
 
 impl Event for zwp_confined_pointer_v1::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
+        if matches!(self, Self::Unconfined) {
+            dispatch::deactivate_constraint(&mut state.world, target);
+        }
         let server = state.world.get::<&ConfinedPointerServer>(target).unwrap();
         simple_event_shunt! {
             server, self => [
@@ -2116,22 +2212,33 @@ impl Event for zwp_confined_pointer_v1::Event {
 
 impl Event for zwp_tablet_seat_v2::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
-        let seat = state.world.get::<&TabletSeatServer>(target).unwrap();
         match self {
             Self::TabletAdded { id } => {
-                let (e, tab) = from_client::<TabletServer, _, _>(&id, state);
+                let Some((e, tab)) = from_client::<TabletServer, _, _>(&id, &mut state.inner)
+                else {
+                    return;
+                };
+                let seat = state.world.get::<&TabletSeatServer>(target).unwrap();
                 seat.tablet_added(&tab);
                 drop(seat);
                 state.world.spawn_at(e, (tab, id));
             }
             Self::ToolAdded { id } => {
-                let (e, tool) = from_client::<TabletToolServer, _, _>(&id, state);
+                let Some((e, tool)) = from_client::<TabletToolServer, _, _>(&id, &mut state.inner)
+                else {
+                    return;
+                };
+                let seat = state.world.get::<&TabletSeatServer>(target).unwrap();
                 seat.tool_added(&tool);
                 drop(seat);
                 state.world.spawn_at(e, (tool, id));
             }
             Self::PadAdded { id } => {
-                let (e, pad) = from_client::<TabletPadServer, _, _>(&id, state);
+                let Some((e, pad)) = from_client::<TabletPadServer, _, _>(&id, &mut state.inner)
+                else {
+                    return;
+                };
+                let seat = state.world.get::<&TabletSeatServer>(target).unwrap();
                 seat.pad_added(&pad);
                 drop(seat);
                 state.world.spawn_at(e, (pad, id));
@@ -2158,11 +2265,15 @@ impl Event for zwp_tablet_v2::Event {
 
 impl Event for zwp_tablet_pad_v2::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
-        let pad = state.world.get::<&TabletPadServer>(target).unwrap();
         let s_surf;
         match self {
             Self::Group { pad_group } => {
-                let (e, s_group) = from_client::<TabletPadGroupServer, _, _>(&pad_group, state);
+                let Some((e, s_group)) =
+                    from_client::<TabletPadGroupServer, _, _>(&pad_group, &mut state.inner)
+                else {
+                    return;
+                };
+                let pad = state.world.get::<&TabletPadServer>(target).unwrap();
                 pad.group(&s_group);
                 drop(pad);
                 state.world.spawn_at(e, (pad_group, s_group));
@@ -2188,10 +2299,13 @@ impl Event for zwp_tablet_pad_v2::Event {
                 else {
                     return;
                 };
+                let pad = state.world.get::<&TabletPadServer>(target).unwrap();
                 pad.enter(serial, &s_tablet, &surface);
             }
-            _ => simple_event_shunt! {
-                pad, self => [
+            _ => {
+                let pad = state.world.get::<&TabletPadServer>(target).unwrap();
+                simple_event_shunt! {
+                    pad, self => [
                     Path { path },
                     Buttons { buttons },
                     Done,
@@ -2208,8 +2322,9 @@ impl Event for zwp_tablet_pad_v2::Event {
                         }
                     },
                     Removed
-                ]
-            },
+                    ]
+                }
+            }
         }
     }
 }
@@ -2317,42 +2432,73 @@ fn from_client<
     S: X11Selection + 'static,
 >(
     client: &Client,
-    state: &InnerServerState<S>,
-) -> (Entity, Server)
+    state: &mut InnerServerState<S>,
+) -> Option<(Entity, Server)>
 where
     Client::Event: Send + Into<ObjectEvent>,
     InnerServerState<S>: wayland_server::Dispatch<Server, Entity>,
 {
+    let Some(obj_key) = client.data::<LateInitObjectKey<Client>>() else {
+        warn!("could not initialize Wayland resource without client data");
+        return None;
+    };
     let entity = state.world.reserve_entity();
-    let server = state
+    let server = match state
         .client
         .create_resource::<_, _, InnerServerState<S>>(&state.dh, 1, entity)
-        .unwrap();
-    let obj_key: &LateInitObjectKey<Client> = client.data().unwrap();
+    {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = state.world.despawn(entity);
+            warn!("could not create resource for a closed Wayland client: {error}");
+            return None;
+        }
+    };
     obj_key.init(entity);
-    (entity, server)
+    Some((entity, server))
 }
 
 impl Event for zwp_tablet_pad_group_v2::Event {
     fn handle<C: XConnection>(self, target: Entity, state: &mut ServerState<C>) {
-        let group = state.world.get::<&TabletPadGroupServer>(target).unwrap();
         match self {
-            Self::Buttons { buttons } => group.buttons(buttons),
+            Self::Buttons { buttons } => {
+                let group = state.world.get::<&TabletPadGroupServer>(target).unwrap();
+                group.buttons(buttons)
+            }
             Self::Ring { ring } => {
-                let (e, s_ring) = from_client::<TabletPadRingServer, _, _>(&ring, state);
+                let Some((e, s_ring)) =
+                    from_client::<TabletPadRingServer, _, _>(&ring, &mut state.inner)
+                else {
+                    return;
+                };
+                let group = state.world.get::<&TabletPadGroupServer>(target).unwrap();
                 group.ring(&s_ring);
                 drop(group);
                 state.world.spawn_at(e, (s_ring, ring));
             }
             Self::Strip { strip } => {
-                let (e, s_strip) = from_client::<TabletPadStripServer, _, _>(&strip, state);
+                let Some((e, s_strip)) =
+                    from_client::<TabletPadStripServer, _, _>(&strip, &mut state.inner)
+                else {
+                    return;
+                };
+                let group = state.world.get::<&TabletPadGroupServer>(target).unwrap();
                 group.strip(&s_strip);
                 drop(group);
                 state.world.spawn_at(e, (s_strip, strip));
             }
-            Self::Modes { modes } => group.modes(modes),
-            Self::ModeSwitch { time, serial, mode } => group.mode_switch(time, serial, mode),
-            Self::Done => group.done(),
+            Self::Modes { modes } => {
+                let group = state.world.get::<&TabletPadGroupServer>(target).unwrap();
+                group.modes(modes)
+            }
+            Self::ModeSwitch { time, serial, mode } => {
+                let group = state.world.get::<&TabletPadGroupServer>(target).unwrap();
+                group.mode_switch(time, serial, mode)
+            }
+            Self::Done => {
+                let group = state.world.get::<&TabletPadGroupServer>(target).unwrap();
+                group.done()
+            }
             _ => log::warn!(
                 "unhandled {} event: {self:?}",
                 std::any::type_name::<Self>()

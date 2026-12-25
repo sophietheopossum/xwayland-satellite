@@ -338,7 +338,7 @@ impl DecorationsBox {
 }
 
 fn draw_pixmap_to_buffer(pixmap: &Pixmap, buffer: &mut [u8]) {
-    // TODO: support big endian?
+    // XRGB8888 stores color channels as BGRX bytes on little-endian hosts.
     for (data, pixel) in buffer
         .as_chunks_mut::<4>()
         .0

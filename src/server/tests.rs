@@ -4,8 +4,8 @@ use crate::xstate::{SetState, WinSize, WmName};
 use crate::{XConnection, timespec_from_millis};
 use rustix::event::{PollFd, PollFlags, poll};
 use std::collections::HashMap;
-use std::io::Write;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::io::{Read, Write};
+use std::os::fd::BorrowedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,8 +33,12 @@ use wayland_protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_m
 use wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use wayland_protocols::{
     wp::{
-        linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+        linux_dmabuf::zv1::client::{
+            zwp_linux_buffer_params_v1::{self as params, ZwpLinuxBufferParamsV1},
+            zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+        },
         pointer_constraints::zv1::client::{
+            zwp_confined_pointer_v1::ZwpConfinedPointerV1,
             zwp_locked_pointer_v1::ZwpLockedPointerV1,
             zwp_pointer_constraints_v1::{self, ZwpPointerConstraintsV1},
         },
@@ -112,6 +116,7 @@ with_optional! {
 struct Compositor {
     compositor: TestObject<WlCompositor>,
     shm: TestObject<WlShm>,
+    dmabuf: TestObject<ZwpLinuxDmabufV1>,
     shell: TestObject<XwaylandShellV1>,
     seat: TestObject<WlSeat>,
     tablet_man: TestObject<ZwpTabletManagerV2>,
@@ -318,8 +323,8 @@ impl super::XConnection for FakeXConnection {
         );
     }
 
-    fn unmap_window(&mut self, _: x::Window) {
-        todo!()
+    fn unmap_window(&mut self, window: x::Window) {
+        self.window_mut(window).mapped = false;
     }
 }
 
@@ -540,6 +545,7 @@ impl<C: XConnection> TestFixture<C> {
 
                 match interface {
                     x if x == WlCompositor::interface().name => bind!(compositor),
+                    x if x == ZwpLinuxDmabufV1::interface().name => bind!(dmabuf),
                     x if x == WlShm::interface().name => bind!(shm),
                     x if x == XwaylandShellV1::interface().name => bind!(shell),
                     x if x == WlSeat::interface().name => bind!(seat),
@@ -663,6 +669,21 @@ impl TestFixture<FakeXConnection> {
 
     fn connection(&self) -> &FakeXConnection {
         &self.satellite.connection
+    }
+
+    #[track_caller]
+    fn wait_for_event<P: Proxy>(
+        &mut self,
+        data: &TestObjectData<P>,
+        matches: impl Fn(&P::Event) -> bool,
+    ) {
+        for pass in 0..=16 {
+            if data.events.lock().unwrap().iter().any(&matches) {
+                return;
+            }
+            assert!(pass < 16, "missing event on {}", P::interface().name);
+            self.run();
+        }
     }
 
     fn object_data<P>(&self, obj: &P) -> Arc<TestObjectData<P>>
@@ -1135,6 +1156,9 @@ where
         }
 
         let new_data = match (msg.sender_id.interface().name, msg.opcode) {
+            (x, params::EVT_CREATED_OPCODE) if x == ZwpLinuxBufferParamsV1::interface().name => {
+                Some(obj_data::<WlBuffer>())
+            }
             (x, opcode) if x == ZwpTabletSeatV2::interface().name => match opcode {
                 EVT_TABLET_ADDED_OPCODE => Some(obj_data::<ZwpTabletV2>()),
                 EVT_TOOL_ADDED_OPCODE => Some(obj_data::<ZwpTabletToolV2>()),
@@ -1192,6 +1216,101 @@ where
 type Req<'a, T> = <T as Proxy>::Request<'a>;
 type Ev<T> = <T as Proxy>::Event;
 
+fn buffer_params(comp: &Compositor) -> TestObject<ZwpLinuxBufferParamsV1> {
+    use std::os::fd::AsFd;
+    let params = TestObject::<ZwpLinuxBufferParamsV1>::from_request(
+        &comp.dmabuf.obj,
+        Req::<ZwpLinuxDmabufV1>::CreateParams {},
+    );
+    // The test compositor checks the plane layout without importing it on a GPU.
+    let fd = std::fs::File::open("/dev/zero").unwrap();
+    params.add(fd.as_fd(), 0, 0, 128, 0, 0);
+    params
+}
+
+#[test]
+fn dmabuf_creation_forwards_buffer_and_release() {
+    for immediate in [false, true] {
+        let (mut f, comp) = TestFixture::new_with_compositor();
+        let (surface, id) = f.create_toplevel(&comp, Window::new(1));
+        let params = buffer_params(&comp);
+        let format = u32::from_le_bytes(*b"XR24");
+        let flags = params::Flags::YInvert;
+        let buffer = if immediate {
+            TestObject::<WlBuffer>::from_request(
+                &params.obj,
+                params::Request::CreateImmed {
+                    width: 32,
+                    height: 16,
+                    format,
+                    flags: WEnum::Value(flags),
+                },
+            )
+            .obj
+        } else {
+            params.create(32, 16, format, flags);
+            f.wait_for_event(&params.data, |event| {
+                matches!(event, params::Event::Created { .. })
+            });
+            let Some(params::Event::Created { buffer }) = params.data.events.lock().unwrap().pop()
+            else {
+                unreachable!()
+            };
+            buffer
+        };
+        params.destroy();
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
+        f.run();
+        f.run();
+        let host = f
+            .testwl
+            .get_surface_data(id)
+            .unwrap()
+            .buffer
+            .clone()
+            .unwrap();
+        assert_eq!(
+            f.testwl.get_buffer_dimensions(&host),
+            testwl::Vec2 { x: 32, y: 16 }
+        );
+        host.release();
+        f.testwl.dispatch();
+        f.wait_for_event(&f.object_data(&buffer), |event| {
+            matches!(event, Ev::<WlBuffer>::Release)
+        });
+        buffer.destroy();
+        f.run();
+        f.run();
+        assert!(!host.is_alive());
+    }
+}
+
+#[test]
+fn dmabuf_import_failure_reaches_the_requesting_client() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let params = buffer_params(&comp);
+    params.create(32, 16, u32::from_le_bytes(*b"AR24"), params::Flags::YInvert);
+    f.wait_for_event(&params.data, |event| matches!(event, params::Event::Failed));
+    assert_eq!(f.testwl.buffer_count(), 0);
+    params.destroy();
+    f.run();
+}
+
+#[test]
+fn dmabuf_destroy_before_reply_releases_the_host_buffer() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let params = buffer_params(&comp);
+    params.create(32, 16, u32::from_le_bytes(*b"XR24"), params::Flags::YInvert);
+    params.destroy();
+    f.run();
+    assert_eq!(f.testwl.buffer_count(), 1);
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.buffer_count(), 0);
+    assert!(params.data.events.lock().unwrap().is_empty());
+}
+
 // Matches Xwayland flow.
 #[test]
 fn toplevel_flow() {
@@ -1238,6 +1357,12 @@ fn popup_flow_simple() {
         &compositor,
         PopupBuilder::new(win_popup, win_toplevel, toplevel_id),
     );
+
+    assert!(f.connection().windows[&win_popup].mapped);
+    f.testwl.popup_done(popup_id);
+    f.run();
+    assert!(!f.connection().windows[&win_popup].mapped);
+    assert!(f.connection().windows[&win_toplevel].mapped);
 
     f.satellite.unmap_window(win_popup);
     f.satellite.destroy_window(win_popup);
@@ -1748,23 +1873,11 @@ fn copy_from_wayland<T: SelectionTest>() {
         .new_selection::<T::SelectionType>()
         .expect("No new selection");
     for mime in &mimes {
-        let data = std::thread::scope(|s| {
-            // receive requires a queue flush - dispatch testwl from another thread
-            s.spawn(|| {
-                let pollfd = unsafe { BorrowedFd::borrow_raw(f.testwl.poll_fd().as_raw_fd()) };
-                let mut pollfd = [PollFd::from_borrowed_fd(pollfd, PollFlags::IN)];
-                let timeout = timespec_from_millis(100);
-                if poll(&mut pollfd, Some(&timeout)).unwrap() == 0 {
-                    panic!("Did not get events for testwl!");
-                }
-                f.testwl.dispatch();
-                while poll(&mut pollfd, Some(&timeout)).unwrap() > 0 {
-                    f.testwl.dispatch();
-                }
-            });
-            selection.receive(mime.mime_type.clone(), &f.satellite)
-        });
-        f.run();
+        let mut pipe = selection.receive_async(mime.mime_type.clone()).unwrap();
+        f.satellite.queue.flush().unwrap();
+        f.testwl.dispatch();
+        let mut data = Vec::new();
+        pipe.read_to_end(&mut data).unwrap();
         assert_eq!(data, mime.data);
     }
 }
@@ -1809,23 +1922,11 @@ fn selection_x11_then_wayland<T: SelectionTest>() {
         .new_selection::<T::SelectionType>()
         .expect("No new selection");
     for mime in &waylanddata {
-        let data = std::thread::scope(|s| {
-            // receive requires a queue flush - dispatch testwl from another thread
-            s.spawn(|| {
-                let pollfd = unsafe { BorrowedFd::borrow_raw(f.testwl.poll_fd().as_raw_fd()) };
-                let mut pollfd = [PollFd::from_borrowed_fd(pollfd, PollFlags::IN)];
-                let timeout = timespec_from_millis(100);
-                if poll(&mut pollfd, Some(&timeout)).unwrap() == 0 {
-                    panic!("Did not get events for testwl!");
-                }
-                f.testwl.dispatch();
-                while poll(&mut pollfd, Some(&timeout)).unwrap() > 0 {
-                    f.testwl.dispatch();
-                }
-            });
-            selection.receive(mime.mime_type.clone(), &f.satellite)
-        });
-        f.run();
+        let mut pipe = selection.receive_async(mime.mime_type.clone()).unwrap();
+        f.satellite.queue.flush().unwrap();
+        f.testwl.dispatch();
+        let mut data = Vec::new();
+        pipe.read_to_end(&mut data).unwrap();
         assert_eq!(data, mime.data);
     }
 }
@@ -1851,6 +1952,52 @@ fn raise_window_on_pointer_event() {
     f.run();
     assert_eq!(f.connection().focused_window, Some(win2));
     assert_eq!(f.satellite.last_hovered, Some(win1));
+}
+
+#[test]
+fn popup_defers_pointer_enter_until_first_motion() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    let parent = Window::new(1);
+    let (_, parent_id) = f.create_toplevel(&comp, parent);
+    let (popup, id) = f.create_popup(&comp, PopupBuilder::new(Window::new(2), parent, parent_id));
+
+    f.testwl.move_pointer_to(id, 3.0, 4.0);
+    f.run();
+    f.run();
+    assert!(
+        !pointer
+            .data
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, Ev::<WlPointer>::Enter { .. }))
+    );
+
+    f.testwl.pointer().motion(42, 7.0, 8.0);
+    f.testwl.pointer().frame();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+
+    let events = pointer.data.events.lock().unwrap();
+    let mut events = events
+        .iter()
+        .filter(|e| !matches!(e, Ev::<WlPointer>::Frame));
+    assert!(matches!(events.next(), Some(Ev::<WlPointer>::Enter {
+        surface, surface_x: 3.0, surface_y: 4.0, ..
+    }) if surface == &popup.obj));
+    assert!(matches!(
+        events.next(),
+        Some(Ev::<WlPointer>::Motion {
+            time: 42,
+            surface_x: 7.0,
+            surface_y: 8.0
+        })
+    ));
+    assert!(events.next().is_none());
 }
 
 #[test]
@@ -2228,36 +2375,42 @@ fn output_offset_surface_positioning() {
 }
 
 #[test]
-fn popup_follows_parent_until_its_own_output_enter() {
-    let (mut f, comp) = TestFixture::new_with_compositor();
-    let (_, first) = f.new_output(0, 0);
-    let (_, second) = f.new_output(500, 100);
-    f.run();
-    let parent = Window::new(1);
-    let (_, parent_id) = f.create_toplevel(&comp, parent);
-    f.testwl.move_surface_to_output(parent_id, &second);
-    f.run();
+fn popup_follows_parent_across_its_own_output_enter() {
+    for compositor_scaling in [false, true] {
+        let (mut f, comp) = TestFixture::new_with_compositor();
+        f.satellite.compositor_scaling = compositor_scaling;
+        let (_, first) = f.new_output(0, 0);
+        let (_, second) = f.new_output(500, 100);
+        f.run();
+        let parent = Window::new(1);
+        let (_, parent_id) = f.create_toplevel(&comp, parent);
+        f.testwl.move_surface_to_output(parent_id, &second);
+        f.run();
 
-    let popup = Window::new(2);
-    let (_, popup_id) = f.create_popup(
-        &comp,
-        PopupBuilder::new(popup, parent, parent_id).x(510).y(110),
-    );
-    // No enter for the popup yet: the X11 offset must follow its real xdg parent.
-    f.testwl.move_output(&second, 600, 200);
-    f.run();
-    f.run();
-    let dims = f.connection().window(popup).dims;
-    assert_eq!((dims.x, dims.y), (610, 210));
+        let popup = Window::new(2);
+        let (_, popup_id) = f.create_popup(
+            &comp,
+            PopupBuilder::new(popup, parent, parent_id).x(510).y(110),
+        );
+        // No enter for the popup yet: the X11 offset must follow its real xdg parent.
+        f.testwl.move_output(&second, 600, 200);
+        f.run();
+        f.run();
+        let dims = f.connection().window(popup).dims;
+        assert_eq!((dims.x, dims.y), (610, 210));
 
-    // An explicit output association takes precedence over the parent's.
-    f.testwl.move_surface_to_output(popup_id, &first);
-    f.run();
-    f.testwl.move_output(&second, 700, 300);
-    f.run();
-    f.run();
-    let dims = f.connection().window(popup).dims;
-    assert_eq!((dims.x, dims.y), (10, 10));
+        // Entering another output changes membership, but X11 coordinates
+        // remain relative to the selected parent.
+        f.testwl.move_surface_to_output(popup_id, &first);
+        f.run();
+        let dims = f.connection().window(popup).dims;
+        assert_eq!((dims.x, dims.y), (610, 210));
+        f.testwl.move_output(&second, 700, 300);
+        f.run();
+        f.run();
+        let dims = f.connection().window(popup).dims;
+        assert_eq!((dims.x, dims.y), (710, 310));
+    }
 }
 
 #[test]
@@ -2572,7 +2725,32 @@ fn events_check<Event: std::fmt::Debug, const N: usize>(
 }
 
 #[test]
-fn tablet_smoke_test() {
+fn tablet_added_after_disconnect_leaves_no_child_entities() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let _seat = TestObject::<ZwpTabletSeatV2>::from_request(
+        &comp.tablet_man.obj,
+        zwp_tablet_manager_v2::Request::GetTabletSeat {
+            seat: comp.seat.obj,
+        },
+    );
+    f.run();
+
+    // Disconnect Xwayland after testwl sends the devices, before satellite forwards them.
+    let state = &mut f.satellite.inner;
+    let before = state.world.len();
+    let read = state.queue.prepare_read().unwrap();
+    assert!(read.read().unwrap() > 0);
+    assert!(state.queue.dispatch_pending(&mut state.world).unwrap() > 0);
+    drop(f.xwls_connection);
+    f.xwls_display.dispatch_clients(state).unwrap();
+    f.satellite.handle_clientside_events();
+    f.satellite.world.flush();
+    f.satellite.handle_clientside_events();
+    assert_eq!(f.satellite.world.len(), before);
+}
+
+#[test]
+fn tablet_seat_forwards_devices_and_pad_controls() {
     let (mut f, comp) = TestFixture::new_with_compositor();
     let seat = TestObject::<ZwpTabletSeatV2>::from_request(
         &comp.tablet_man.obj,
@@ -2580,10 +2758,9 @@ fn tablet_smoke_test() {
             seat: comp.seat.obj,
         },
     );
-    // Not sure why exactly this requires 4 runs but it works so idk
-    for _ in 0..4 {
-        f.run();
-    }
+    f.wait_for_event(&seat.data, |e| {
+        matches!(e, zwp_tablet_seat_v2::Event::PadAdded { .. })
+    });
 
     let events = std::mem::take(&mut *seat.data.events.lock().unwrap()).into_iter();
     let (mut tab_id, mut tool_id, mut pad_id) = (None, None, None);
@@ -2615,8 +2792,8 @@ fn tablet_smoke_test() {
     );
     let (tab_id, tool_id, pad_id) = (tab_id.unwrap(), tool_id.unwrap(), pad_id.unwrap());
 
-    // For reasons beyond my mortal understanding, `id.object_data()` does not work properly.
     let tab_data = f.object_data(&tab_id);
+    f.wait_for_event(&tab_data, |e| matches!(e, zwp_tablet_v2::Event::Done));
     let tab_events = std::mem::take(&mut *tab_data.events.lock().unwrap()).into_iter();
     events_check(
         tab_events,
@@ -2627,6 +2804,7 @@ fn tablet_smoke_test() {
     );
 
     let tool_data = f.object_data(&tool_id);
+    f.wait_for_event(&tool_data, |e| matches!(e, zwp_tablet_tool_v2::Event::Done));
     let tool_events = std::mem::take(&mut *tool_data.events.lock().unwrap()).into_iter();
     events_check(
         tool_events,
@@ -2644,6 +2822,7 @@ fn tablet_smoke_test() {
     );
 
     let pad_data = f.object_data(&pad_id);
+    f.wait_for_event(&pad_data, |e| matches!(e, zwp_tablet_pad_v2::Event::Done));
     let pad_events = std::mem::take(&mut *pad_data.events.lock().unwrap()).into_iter();
     let mut group = None;
     events_check(
@@ -2663,6 +2842,9 @@ fn tablet_smoke_test() {
 
     let group = group.unwrap();
     let g_data = f.object_data(&group);
+    f.wait_for_event(&g_data, |e| {
+        matches!(e, zwp_tablet_pad_group_v2::Event::Done)
+    });
     let g_events = std::mem::take(&mut *g_data.events.lock().unwrap()).into_iter();
     events_check(
         g_events,
@@ -3157,27 +3339,172 @@ fn touch_fractional_scale() {
 
     let do_touch = |f: &mut TestFixture<_>, x, y| {
         f.testwl.touch().down(0, 0, &server_surface, 0, x, y);
+        f.testwl.touch().shape(0, 10.0, 6.0);
+        f.testwl.touch().orientation(0, -30.0);
+        f.testwl.touch().up(1, 1, 0);
+        f.testwl.touch().frame();
         f.testwl.dispatch();
         f.run();
         f.run();
         let events = &mut touch.data.events.lock().unwrap();
-        assert_eq!(events.len(), 1);
-        let event = events.pop().unwrap();
-        let wl_touch::Event::Down { x, y, .. } = event else {
-            panic!("Got unexpected event: {event:?}");
+        let [
+            wl_touch::Event::Down { x, y, .. },
+            wl_touch::Event::Shape {
+                id: 0,
+                major,
+                minor,
+            },
+            wl_touch::Event::Orientation {
+                id: 0,
+                orientation: -30.0,
+            },
+            wl_touch::Event::Up { id: 0, .. },
+            wl_touch::Event::Frame,
+        ] = events.as_slice()
+        else {
+            panic!("Unexpected touch events: {events:?}");
         };
-        (x, y)
+        let point = (*x, *y, *major, *minor);
+        events.clear();
+        point
     };
 
-    let (x, y) = do_touch(&mut f, 20.0, 40.0);
-    assert_eq!(x, 20.0);
-    assert_eq!(y, 40.0);
+    assert_eq!(do_touch(&mut f, 20.0, 40.0), (20.0, 40.0, 10.0, 6.0));
 
     fractional.preferred_scale(180); // 1.5 scale
     f.run();
-    let (x, y) = do_touch(&mut f, 20.0, 40.0);
-    assert_eq!(x, 20.0 * 1.5);
-    assert_eq!(y, 40.0 * 1.5);
+    assert_eq!(do_touch(&mut f, 20.0, 40.0), (30.0, 60.0, 15.0, 9.0));
+}
+
+#[test]
+fn touch_surface_removal_cancels_the_last_contact() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let touch = TestObject::<WlTouch>::from_request(&comp.seat.obj, wl_seat::Request::GetTouch {});
+    let win = Window::new(1);
+    let (surface, id) = f.create_toplevel(&comp, win);
+    let host = f.testwl.get_surface_data(id).unwrap().surface.clone();
+    f.testwl.touch().down(1, 1, &host, 7, 4.0, 5.0);
+    f.testwl.touch().frame();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    f.satellite.unmap_window(win);
+    surface.obj.destroy();
+    f.run();
+    f.testwl.touch().motion(2, 7, 15.0, 25.0);
+    f.testwl.touch().shape(7, 10.0, 6.0);
+    f.testwl.touch().orientation(7, 45.0);
+    f.testwl.touch().up(2, 3, 7);
+    f.testwl.touch().frame();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    assert!(matches!(
+        touch.data.events.lock().unwrap().as_slice(),
+        [
+            wl_touch::Event::Down { id: 7, .. },
+            wl_touch::Event::Frame,
+            wl_touch::Event::Cancel,
+        ]
+    ));
+}
+
+#[test]
+fn touch_contacts_and_pointer_keep_independent_focus() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    let touch = TestObject::<WlTouch>::from_request(&comp.seat.obj, wl_seat::Request::GetTouch {});
+    let (_, a) = f.create_toplevel(&comp, Window::new(1));
+    let (_, b) = f.create_toplevel(&comp, Window::new(2));
+    let surface_a = f.testwl.get_surface_data(a).unwrap().surface.clone();
+    let surface_b = f.testwl.get_surface_data(b).unwrap().surface.clone();
+    let b_entity = f.satellite.windows[&Window::new(2)];
+    f.satellite
+        .world
+        .get::<&mut super::event::SurfaceScaleFactor>(b_entity)
+        .unwrap()
+        .0 = 2.0;
+
+    f.testwl.move_pointer_to(a, 1.0, 2.0);
+    f.testwl.touch().down(1, 1, &surface_a, 3, 1.0, 2.0);
+    f.testwl.touch().down(2, 2, &surface_b, 7, 1.0, 2.0);
+    f.testwl.touch().motion(3, 3, 4.0, 5.0);
+    f.testwl.touch().motion(4, 7, 6.0, 7.0);
+    f.testwl.touch().up(3, 5, 7);
+    f.testwl.touch().motion(6, 3, 8.0, 9.0);
+    f.testwl.touch().frame();
+    f.testwl.pointer().motion(7, 10.0, 11.0);
+    f.testwl.touch().cancel();
+    f.testwl.pointer().motion(8, 12.0, 13.0);
+    f.testwl.pointer().frame();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+
+    let events = touch.data.events.lock().unwrap();
+    let motions: Vec<_> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            wl_touch::Event::Motion { id, x, y, .. } => Some((*id, *x, *y)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(motions, [(3, 4.0, 5.0), (7, 12.0, 14.0), (3, 8.0, 9.0)]);
+    assert!(matches!(events.last(), Some(wl_touch::Event::Cancel)));
+    let motions: Vec<_> = pointer
+        .data
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|ev| match ev {
+            Ev::<WlPointer>::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => Some((*surface_x, *surface_y)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(motions, [(10.0, 11.0), (12.0, 13.0)]);
+}
+
+#[test]
+fn touch_release_only_retires_its_own_contacts() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let old = TestObject::<WlTouch>::from_request(&comp.seat.obj, wl_seat::Request::GetTouch {});
+    let (_, id) = f.create_toplevel(&comp, Window::new(1));
+    let surface = f.testwl.get_surface_data(id).unwrap().surface.clone();
+    f.testwl.touch().down(1, 1, &surface, 0, 2.0, 3.0);
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    old.obj.release();
+    f.run();
+    assert_eq!(
+        f.satellite
+            .world
+            .query::<&super::event::TouchFocus>()
+            .iter()
+            .count(),
+        0
+    );
+
+    let touch = TestObject::<WlTouch>::from_request(&comp.seat.obj, wl_seat::Request::GetTouch {});
+    f.run();
+    f.testwl.touch().down(2, 2, &surface, 0, 4.0, 5.0);
+    f.testwl.touch().up(3, 3, 0);
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    assert!(matches!(
+        touch.data.events.lock().unwrap().as_slice(),
+        [
+            wl_touch::Event::Down { id: 0, .. },
+            wl_touch::Event::Up { id: 0, .. },
+        ]
+    ));
 }
 
 #[test]
@@ -3200,10 +3527,9 @@ fn tablet_tool_fractional_scale() {
             seat: comp.seat.obj,
         },
     );
-    // Not sure why exactly this requires 4 runs but it works so idk
-    for _ in 0..4 {
-        f.run();
-    }
+    f.wait_for_event(&seat.data, |e| {
+        matches!(e, zwp_tablet_seat_v2::Event::ToolAdded { .. })
+    });
 
     let mut tool = None;
     for event in seat.data.events.lock().unwrap().drain(..) {
@@ -3215,6 +3541,9 @@ fn tablet_tool_fractional_scale() {
 
     let client_tool = tool.expect("Didn't get tool");
     let client_data = f.object_data(&client_tool);
+    f.wait_for_event(&client_data, |e| {
+        matches!(e, zwp_tablet_tool_v2::Event::Done)
+    });
     let server_tool = f.testwl.tablet_tool().clone();
     let tablet = f.testwl.tablet().clone();
 
@@ -3366,6 +3695,7 @@ fn scaled_pointer_lock_position_hint() {
         },
     );
     locked_pointer.set_cursor_position_hint(75.0, 75.0);
+    surface.commit();
     f.run();
     f.run();
 
@@ -3377,6 +3707,21 @@ fn scaled_pointer_lock_position_hint() {
     assert_eq!(
         lock_data.cursor_hint,
         Some(testwl::Vec2f { x: 50.0, y: 50.0 })
+    );
+    let fractional = f
+        .testwl
+        .get_surface_data(id)
+        .unwrap()
+        .fractional
+        .as_ref()
+        .unwrap();
+    fractional.preferred_scale(240);
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    assert_eq!(
+        f.testwl.locked_pointer().unwrap().cursor_hint,
+        Some(testwl::Vec2f { x: 37.5, y: 37.5 })
     );
 }
 
@@ -4316,9 +4661,6 @@ fn decorations_max_height_int_max() {
     );
 }
 
-#[test]
-fn popup_pointer_motion_workaround() {}
-
 fn cursor_viewport(f: &TestFixture<FakeXConnection>) -> (i32, i32) {
     let id = f
         .testwl
@@ -4971,52 +5313,54 @@ fn test_base_scale_override() {
 
 #[test]
 fn input_region_scaling() {
-    let (mut f, comp) = TestFixture::new_with_compositor();
-    f.satellite.compositor_scaling = true;
-    let win = Window::new(1);
-    let (surface, id) = f.create_toplevel(&comp, win);
+    for compositor_scaling in [false, true] {
+        let (mut f, comp) = TestFixture::new_with_compositor();
+        f.satellite.compositor_scaling = compositor_scaling;
+        let win = Window::new(1);
+        let (surface, id) = f.create_toplevel(&comp, win);
 
-    let surface_entity = f.satellite.windows[&win];
-    f.satellite
-        .world
-        .get::<&mut super::event::SurfaceScaleFactor>(surface_entity)
-        .unwrap()
-        .0 = 2.0;
+        let surface_entity = f.satellite.windows[&win];
+        f.satellite
+            .world
+            .get::<&mut super::event::SurfaceScaleFactor>(surface_entity)
+            .unwrap()
+            .0 = 2.0;
 
-    let region = comp.create_region();
-    region
-        .send_request(Req::<WlRegion>::Add {
-            x: 20,
-            y: 40,
-            width: 200,
-            height: 100,
-        })
-        .unwrap();
+        let region = comp.create_region();
+        region
+            .send_request(Req::<WlRegion>::Add {
+                x: 20,
+                y: 40,
+                width: 200,
+                height: 100,
+            })
+            .unwrap();
 
-    surface
-        .send_request(Req::<WlSurface>::SetInputRegion {
-            region: Some(region.obj.clone()),
-        })
-        .unwrap();
-    surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+        surface
+            .send_request(Req::<WlSurface>::SetInputRegion {
+                region: Some(region.obj.clone()),
+            })
+            .unwrap();
+        surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
 
-    f.run();
-    f.run();
+        f.run();
+        f.run();
 
-    let surface_data = f.testwl.get_surface_data(id).unwrap();
-    // A scale factor of 2.0 downsamples [20, 40, 200, 100] to [10, 20, 100, 50].
-    assert_eq!(surface_data.input_region, Some(vec![(10, 20, 100, 50)]));
+        let surface_data = f.testwl.get_surface_data(id).unwrap();
+        // A scale factor of 2.0 downsamples [20, 40, 200, 100] to [10, 20, 100, 50].
+        assert_eq!(surface_data.input_region, Some(vec![(10, 20, 100, 50)]));
 
-    surface
-        .send_request(Req::<WlSurface>::SetInputRegion { region: None })
-        .unwrap();
-    surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+        surface
+            .send_request(Req::<WlSurface>::SetInputRegion { region: None })
+            .unwrap();
+        surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
 
-    f.run();
-    f.run();
+        f.run();
+        f.run();
 
-    let surface_data = f.testwl.get_surface_data(id).unwrap();
-    assert_eq!(surface_data.input_region, None);
+        let surface_data = f.testwl.get_surface_data(id).unwrap();
+        assert_eq!(surface_data.input_region, None);
+    }
 }
 
 #[test]
@@ -5894,6 +6238,457 @@ fn popup_uses_unique_group_parent_before_other_application_hover() {
 }
 
 #[test]
+fn pointer_lock_region_uses_surface_scale() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.satellite.compositor_scaling = true;
+    let (_, output) = f.new_output(0, 0);
+    output.scale(2);
+    output.done();
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    let win = Window::new(1);
+    let (surface, id) = f.create_toplevel(&comp, win);
+    f.testwl.move_surface_to_output(id, &output);
+    f.run();
+    let region = comp.create_region();
+    region.add(4, 8, 20, 24);
+    let lock = TestObject::<ZwpLockedPointerV1>::from_request(
+        &comp.pointer_constraints.obj,
+        zwp_pointer_constraints_v1::Request::LockPointer {
+            surface: surface.obj.clone(),
+            pointer: pointer.obj.clone(),
+            region: Some(region.obj.clone()),
+            lifetime: WEnum::Value(zwp_pointer_constraints_v1::Lifetime::Persistent),
+        },
+    );
+    f.run();
+    f.run();
+    assert_eq!(
+        f.testwl.locked_pointer().unwrap().region,
+        Some(vec![(2, 4, 10, 12)])
+    );
+    region.add(8, 8, 4, 4);
+    region.destroy();
+    output.scale(1);
+    output.done();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    assert_eq!(
+        f.testwl.locked_pointer().unwrap().region,
+        Some(vec![(4, 8, 20, 24)])
+    );
+    let empty = comp.create_region();
+    lock.set_region(Some(&empty.obj));
+    surface.commit();
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.locked_pointer().unwrap().region, Some(vec![]));
+    lock.set_region(None);
+    surface.commit();
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.locked_pointer().unwrap().region, None);
+    output.scale(2);
+    output.done();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.locked_pointer().unwrap().region, None);
+}
+
+#[test]
+fn confined_pointer_rescales_the_replacement_region() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    let (_, output) = f.new_output(0, 0);
+    let (surface, id) = f.create_toplevel(&comp, Window::new(1));
+    f.testwl.move_surface_to_output(id, &output);
+    f.run();
+    let region = comp.create_region();
+    region.add(2, 4, 16, 20);
+    let confined = TestObject::<ZwpConfinedPointerV1>::from_request(
+        &comp.pointer_constraints.obj,
+        zwp_pointer_constraints_v1::Request::ConfinePointer {
+            surface: surface.obj.clone(),
+            pointer: pointer.obj.clone(),
+            region: None,
+            lifetime: WEnum::Value(zwp_pointer_constraints_v1::Lifetime::Persistent),
+        },
+    );
+    confined.set_region(Some(&region.obj));
+    region.destroy();
+    surface.commit();
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.confined_region(), Some(&vec![(2, 4, 16, 20)]));
+    output.scale(2);
+    output.done();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.confined_region(), Some(&vec![(1, 2, 8, 10)]));
+    confined.set_region(None);
+    surface.commit();
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.confined_region(), None);
+}
+
+fn constrain_two_surfaces(
+    comp: &Compositor,
+    first: &WlSurface,
+    second: &WlSurface,
+    region: &WlRegion,
+    lifetime: zwp_pointer_constraints_v1::Lifetime,
+) -> (
+    TestObject<ZwpLockedPointerV1>,
+    TestObject<ZwpConfinedPointerV1>,
+) {
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    let lock = TestObject::<ZwpLockedPointerV1>::from_request(
+        &comp.pointer_constraints.obj,
+        zwp_pointer_constraints_v1::Request::LockPointer {
+            surface: first.clone(),
+            pointer: pointer.obj.clone(),
+            region: Some(region.clone()),
+            lifetime: WEnum::Value(lifetime),
+        },
+    );
+    let confined = TestObject::<ZwpConfinedPointerV1>::from_request(
+        &comp.pointer_constraints.obj,
+        zwp_pointer_constraints_v1::Request::ConfinePointer {
+            surface: second.clone(),
+            pointer: pointer.obj.clone(),
+            region: Some(region.clone()),
+            lifetime: WEnum::Value(lifetime),
+        },
+    );
+    (lock, confined)
+}
+
+#[test]
+fn pointer_constraints_wait_for_their_own_surface_commit() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.satellite.compositor_scaling = true;
+    let (_, output) = f.new_output(0, 0);
+    let (first, id) = f.create_toplevel(&comp, Window::new(1));
+    let (second, _) = f.create_toplevel(&comp, Window::new(2));
+    let region = comp.create_region();
+    region.add(2, 4, 16, 20);
+    let (lock, confined) = constrain_two_surfaces(
+        &comp,
+        &first,
+        &second,
+        &region,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+    );
+    lock.set_cursor_position_hint(8.0, 12.0);
+    first.set_input_region(Some(&region.obj));
+    first.commit();
+    f.run();
+    f.run();
+
+    // A scale change commits the viewport, but must not publish pending client state.
+    let replacement = comp.create_region();
+    replacement.add(4, 8, 24, 28);
+    lock.set_region(Some(&replacement.obj));
+    confined.set_region(Some(&replacement.obj));
+    first.set_input_region(Some(&replacement.obj));
+    replacement.add(1, 1, 10, 10);
+    replacement.destroy();
+    lock.set_cursor_position_hint(20.0, 30.0);
+    output.scale(2);
+    output.done();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    let old = Some(vec![(1, 2, 8, 10)]);
+    let new = Some(vec![(2, 4, 12, 14)]);
+    let locked = f.testwl.locked_pointer().unwrap();
+    assert_eq!(locked.region, old);
+    assert_eq!(locked.cursor_hint, Some(testwl::Vec2f { x: 4.0, y: 6.0 }));
+    assert_eq!(f.testwl.confined_region(), old.as_ref());
+    assert_eq!(f.testwl.get_surface_data(id).unwrap().input_region, old);
+
+    first.commit();
+    f.run();
+    f.run();
+    let locked = f.testwl.locked_pointer().unwrap();
+    assert_eq!(locked.region, new);
+    assert_eq!(locked.cursor_hint, Some(testwl::Vec2f { x: 10.0, y: 15.0 }));
+    assert_eq!(f.testwl.get_surface_data(id).unwrap().input_region, new);
+    assert_eq!(f.testwl.confined_region(), old.as_ref());
+    second.commit();
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.confined_region(), new.as_ref());
+
+    lock.set_region(None);
+    confined.set_region(None);
+    first.set_input_region(None);
+    output.scale(1);
+    output.done();
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    let unscaled = Some(vec![(4, 8, 24, 28)]);
+    assert_eq!(f.testwl.locked_pointer().unwrap().region, unscaled);
+    assert_eq!(f.testwl.confined_region(), unscaled.as_ref());
+    assert_eq!(
+        f.testwl.get_surface_data(id).unwrap().input_region,
+        unscaled
+    );
+    first.commit();
+    second.commit();
+    f.run();
+    f.run();
+    assert_eq!(f.testwl.locked_pointer().unwrap().region, None);
+    assert_eq!(f.testwl.confined_region(), None);
+    assert_eq!(f.testwl.get_surface_data(id).unwrap().input_region, None);
+}
+
+#[test]
+fn pointer_constraints_respect_lifetime_after_deactivation() {
+    use zwp_pointer_constraints_v1::Lifetime;
+    for lifetime in [Lifetime::Oneshot, Lifetime::Persistent] {
+        let (mut f, comp) = TestFixture::new_with_compositor();
+        f.satellite.compositor_scaling = true;
+        let (_, output) = f.new_output(0, 0);
+        let (first, _) = f.create_toplevel(&comp, Window::new(1));
+        let (second, _) = f.create_toplevel(&comp, Window::new(2));
+        let region = comp.create_region();
+        region.add(2, 4, 16, 20);
+        let (lock, confined) = constrain_two_surfaces(&comp, &first, &second, &region, lifetime);
+        f.run();
+        f.run();
+        let locked = &f.testwl.locked_pointer().unwrap().object;
+        locked.locked();
+        locked.unlocked();
+        let confine = &f.testwl.confined_pointer().unwrap().object;
+        confine.confined();
+        confine.unconfined();
+        f.testwl.dispatch();
+        f.run();
+        f.run();
+        assert_eq!(lock.data.events.lock().unwrap().len(), 2);
+        assert_eq!(confined.data.events.lock().unwrap().len(), 2);
+        output.scale(2);
+        output.done();
+        f.testwl.dispatch();
+        f.run();
+        f.run();
+        let expected = if lifetime == Lifetime::Oneshot {
+            Some(vec![(2, 4, 16, 20)])
+        } else {
+            Some(vec![(1, 2, 8, 10)])
+        };
+        assert_eq!(f.testwl.locked_pointer().unwrap().region, expected);
+        assert_eq!(f.testwl.confined_region(), expected.as_ref());
+        lock.destroy();
+        confined.destroy();
+        f.run();
+        f.run();
+        assert!(f.testwl.locked_pointer().is_none());
+        assert!(f.testwl.confined_pointer().is_none());
+    }
+}
+
+#[test]
+fn pointer_constraints_do_not_follow_remapped_windows() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.satellite.compositor_scaling = true;
+    let (_, output) = f.new_output(0, 0);
+    let (first, _) = f.create_toplevel(&comp, Window::new(1));
+    let (second, _) = f.create_toplevel(&comp, Window::new(2));
+    let region = comp.create_region();
+    region.add(2, 4, 16, 20);
+    let (lock, confined) = constrain_two_surfaces(
+        &comp,
+        &first,
+        &second,
+        &region,
+        zwp_pointer_constraints_v1::Lifetime::Persistent,
+    );
+    lock.set_cursor_position_hint(8.0, 12.0);
+    confined.set_region(None);
+    first.set_input_region(Some(&region.obj));
+    f.run();
+    f.run();
+    for (win, surface, scale) in [(Window::new(1), first, 2), (Window::new(2), second, 1)] {
+        f.satellite.unmap_window(win);
+        surface.destroy();
+        f.run();
+        let (buffer, next) = comp.create_surface();
+        f.map_window(&comp, win, &next.obj, &buffer);
+        f.run();
+        let id = f.check_new_surface();
+        assert_eq!(f.testwl.get_surface_data(id).unwrap().input_region, None);
+        output.scale(scale);
+        output.done();
+        f.testwl.dispatch();
+        f.run();
+        f.run();
+        assert_eq!(f.testwl.locked_pointer().unwrap().cursor_hint, None);
+        assert_eq!(
+            f.testwl.locked_pointer().unwrap().region,
+            Some(vec![(2, 4, 16, 20)])
+        );
+        // The second constraint survives the first remap, then stops tracking scale.
+        assert_eq!(f.testwl.confined_region(), Some(&vec![(1, 2, 8, 10)]));
+    }
+    lock.destroy();
+    confined.destroy();
+    f.run();
+}
+
+#[test]
+fn input_region_replacement_under_compositor_scaling() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.satellite.compositor_scaling = true;
+    let win = Window::new(1);
+    let (surface, id) = f.create_toplevel(&comp, win);
+
+    let surface_entity = f.satellite.windows[&win];
+    f.satellite
+        .world
+        .get::<&mut super::event::SurfaceScaleFactor>(surface_entity)
+        .unwrap()
+        .0 = 2.0;
+
+    let region = comp.create_region();
+    region
+        .send_request(Req::<WlRegion>::Add {
+            x: 40,
+            y: 80,
+            width: 400,
+            height: 200,
+        })
+        .unwrap();
+
+    surface
+        .send_request(Req::<WlSurface>::SetInputRegion {
+            region: Some(region.obj.clone()),
+        })
+        .unwrap();
+    surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+
+    f.run();
+    f.run();
+
+    let surface_data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(surface_data.input_region, Some(vec![(20, 40, 200, 100)]));
+
+    let region2 = comp.create_region();
+    region2
+        .send_request(Req::<WlRegion>::Add {
+            x: 10,
+            y: 20,
+            width: 50,
+            height: 60,
+        })
+        .unwrap();
+    region2
+        .send_request(Req::<WlRegion>::Add {
+            x: 100,
+            y: 120,
+            width: 80,
+            height: 40,
+        })
+        .unwrap();
+    surface
+        .send_request(Req::<WlSurface>::SetInputRegion {
+            region: Some(region2.obj.clone()),
+        })
+        .unwrap();
+    surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+
+    f.run();
+    f.run();
+
+    let surface_data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(
+        surface_data.input_region,
+        Some(vec![(5, 10, 25, 30), (50, 60, 40, 20)])
+    );
+
+    surface
+        .send_request(Req::<WlSurface>::SetInputRegion { region: None })
+        .unwrap();
+    surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+
+    f.run();
+    f.run();
+
+    let surface_data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(surface_data.input_region, None);
+}
+
+#[test]
+fn surface_destroy_with_active_input_region() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (surface, id) = f.create_toplevel(&comp, win);
+
+    for i in 1..=5 {
+        let region = comp.create_region();
+        region
+            .send_request(Req::<WlRegion>::Add {
+                x: i * 10,
+                y: i * 10,
+                width: 100,
+                height: 100,
+            })
+            .unwrap();
+        surface
+            .send_request(Req::<WlSurface>::SetInputRegion {
+                region: Some(region.obj),
+            })
+            .unwrap();
+        surface.send_request(Req::<WlSurface>::Commit {}).unwrap();
+        f.run();
+    }
+
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(data.input_region, Some(vec![(50, 50, 100, 100)]));
+
+    f.satellite.unmap_window(win);
+    f.satellite.destroy_window(win);
+    surface.obj.destroy();
+    f.run();
+    f.run();
+
+    assert!(f.testwl.get_surface_data(id).is_none());
+}
+
+#[test]
+fn legacy_scale_updates_the_input_mask_without_a_pointer_constraint() {
+    let mut f = TestFixture::new_pre_connect(|testwl| testwl.enable_fractional_scale());
+    let comp = f.compositor();
+    let (_, output) = f.new_output(0, 0);
+    let (surface, id) = f.create_toplevel(&comp, Window::new(1));
+    f.testwl.move_surface_to_output(id, &output);
+    let region = comp.create_region();
+    region.add(20, 40, 100, 80);
+    surface.set_input_region(Some(&region.obj));
+    surface.commit();
+    f.run();
+    f.run();
+    let host = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(host.input_region, Some(vec![(20, 40, 100, 80)]));
+    host.fractional.as_ref().unwrap().preferred_scale(240);
+    f.testwl.dispatch();
+    f.run();
+    f.run();
+    assert_eq!(
+        f.testwl.get_surface_data(id).unwrap().input_region,
+        Some(vec![(10, 20, 50, 40)])
+    );
+}
+
+#[test]
 fn popup_reposition_is_relative_to_the_selected_parent() {
     for scale in [1, 2] {
         let (mut f, comp) = TestFixture::new_with_compositor();
@@ -5974,10 +6769,539 @@ fn popup_group_fallback_is_unambiguous_and_keeps_explicit_priority() {
         .unwrap()
         .attrs
         .group = Some(group);
-    assert_eq!(f.satellite.popup_parent(popup, None), Some(other));
+    assert_eq!(f.satellite.popup_parent(popup, None), None);
     assert_eq!(f.satellite.popup_parent(popup, Some(a)), Some(a));
     f.satellite.unmap_window(b);
     f.run();
     assert_eq!(f.satellite.popup_parent(popup, None), Some(a));
     assert_eq!(f.satellite.popup_parent(popup, Some(other)), Some(other));
+    f.satellite.unmap_window(a);
+    f.run();
+    assert_eq!(f.satellite.popup_parent(popup, None), None);
+}
+
+// Replay only geometry/events captured from the live anomaly; no real browser.
+#[test]
+fn popup_coordinate_replay_keeps_parent_space_across_output_enter() {
+    let mut f = TestFixture::new_pre_connect(|wl| wl.enable_fractional_scale());
+    let comp = f.compositor();
+    f.new_output(2160, 0);
+    let (_, left) = f.new_output(0, 720);
+    let (_, right) = f.new_output(3440, 720);
+    f.run();
+    f.run();
+    let root = Window::new(1);
+    let (_, root_id) = f.create_toplevel(&comp, root);
+    f.testwl.move_surface_to_output(root_id, &left);
+    f.testwl
+        .get_surface_data(root_id)
+        .unwrap()
+        .fractional
+        .as_ref()
+        .unwrap()
+        .preferred_scale(180);
+    f.run();
+    f.run();
+    assert_eq!(f.connection().window(root).dims.x, 0);
+    assert_eq!(f.connection().window(root).dims.y, 720);
+    let first = Window::new(2);
+    let (_, first_id) = f.create_popup(
+        &comp,
+        PopupBuilder::new(first, root, root_id)
+            .x(241)
+            .y(748)
+            .width(800)
+            .height(1412)
+            .scale(1.5),
+    );
+    f.testwl.move_surface_to_output(first_id, &right);
+    f.run();
+    f.run();
+    let a = f.connection().window(first).dims;
+    // Model the monitor-bound clamp suggested by the captured x=3440-800.
+    // This is an explicit client model, not a claim to execute Chromium code.
+    let requested_second_x = (a.x as i32 + a.width as i32).min(3440 - 800) as i16;
+    f.satellite.last_hovered = Some(root);
+    let second = Window::new(3);
+    let (_, second_id) = f.create_popup(
+        &comp,
+        PopupBuilder::new(second, root, root_id)
+            .x(requested_second_x)
+            .y(798)
+            .width(800)
+            .height(1317)
+            .scale(1.5),
+    );
+    f.testwl.move_surface_to_output(second_id, &right);
+    f.run();
+    f.run();
+    let b = f.connection().window(second).dims;
+    assert!(
+        (b.x as i32 - a.x as i32 - a.width as i32).abs() <= 2,
+        "popup output enter must not change its parent-relative X11 frame"
+    );
+}
+
+#[test]
+fn popup_coordinate_replay_preserves_nonzero_parent_origin() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.new_output(0, 0);
+    let (_, output) = f.new_output(500, 100);
+    let root = Window::new(1);
+    let (_, root_id) = f.create_toplevel(&comp, root);
+    f.testwl.move_surface_to_output(root_id, &output);
+    f.run();
+    f.run();
+    let first = Window::new(2);
+    let (_, first_id) =
+        f.create_popup(&comp, PopupBuilder::new(first, root, root_id).x(510).y(110));
+    // xdg_popup.configure is relative to the parent, even before output enter.
+    assert_eq!(f.connection().window(first).dims.x, 510);
+    assert_eq!(f.connection().window(first).dims.y, 110);
+    f.testwl.move_surface_to_output(first_id, &output);
+    f.run();
+    f.run();
+}
+
+#[test]
+fn popup_coordinates_signed_nested_parent_scale_and_output_relocation() {
+    let mut f = TestFixture::new_pre_connect(|wl| wl.enable_fractional_scale());
+    let comp = f.compositor();
+    f.new_output(0, 0);
+    let (_, output) = f.new_output(500, 100);
+    let root = Window::new(1);
+    let (_, root_id) = f.create_toplevel(&comp, root);
+    f.testwl.move_surface_to_output(root_id, &output);
+    f.testwl
+        .get_surface_data(root_id)
+        .unwrap()
+        .fractional
+        .as_ref()
+        .unwrap()
+        .preferred_scale(180);
+    f.run();
+    f.run();
+    let first = Window::new(2);
+    let (_, first_id) = f.create_popup(
+        &comp,
+        PopupBuilder::new(first, root, root_id)
+            .x(470)
+            .y(70)
+            .width(90)
+            .height(90)
+            .scale(1.5),
+    );
+    assert_eq!(
+        (
+            f.connection().window(first).dims.x,
+            f.connection().window(first).dims.y
+        ),
+        (470, 70)
+    );
+    f.testwl.move_surface_to_output(first_id, &output);
+    // The parent's scale projects position; a different child scale sizes its viewport.
+    f.testwl
+        .get_surface_data(first_id)
+        .unwrap()
+        .fractional
+        .as_ref()
+        .unwrap()
+        .preferred_scale(120);
+    f.run();
+    f.run();
+    let nested = Window::new(3);
+    let (_, nested_id) = f.create_popup(
+        &comp,
+        PopupBuilder::new(nested, first, first_id)
+            .transient_for(first)
+            .x(450)
+            .y(55)
+            .width(20)
+            .height(20),
+    );
+    f.testwl.move_surface_to_output(nested_id, &output);
+    f.run();
+    f.run();
+    assert_eq!(
+        (
+            f.connection().window(nested).dims.x,
+            f.connection().window(nested).dims.y
+        ),
+        (450, 55)
+    );
+    let wanted = WindowDims {
+        x: 515,
+        y: 115,
+        width: 90,
+        height: 90,
+    };
+    f.reconfigure_window(first, wanted, true);
+    f.run();
+    f.run();
+    let a = f.connection().window(first).dims;
+    assert_eq!((a.x, a.y), (515, 115));
+    // Its first parent has moved by (45,45), without a new nested configure.
+    let b = f.connection().window(nested).dims;
+    assert_eq!((b.x, b.y), (495, 100));
+    let data = f.testwl.get_surface_data(first_id).unwrap();
+    assert_eq!(
+        data.popup().positioner_state.offset,
+        testwl::Vec2 { x: 10, y: 10 }
+    );
+    // Output movement updates the root first and then every descendant once.
+    f.testwl.move_output(&output, 650, 250);
+    f.run();
+    f.run();
+    assert_eq!(
+        (
+            f.connection().window(root).dims.x,
+            f.connection().window(root).dims.y
+        ),
+        (650, 250)
+    );
+    assert_eq!(
+        (
+            f.connection().window(first).dims.x,
+            f.connection().window(first).dims.y
+        ),
+        (665, 265)
+    );
+    assert_eq!(
+        (
+            f.connection().window(nested).dims.x,
+            f.connection().window(nested).dims.y
+        ),
+        (645, 250)
+    );
+}
+
+#[test]
+fn popup_coordinates_parent_move_when_child_is_on_another_output() {
+    let mut f = TestFixture::new_pre_connect(|wl| wl.enable_fractional_scale());
+    let comp = f.compositor();
+    f.new_output(0, 0);
+    let (_, left) = f.new_output(500, 100);
+    let (_, right) = f.new_output(1500, 100);
+    let root = Window::new(1);
+    let (_, root_id) = f.create_toplevel(&comp, root);
+    f.testwl.move_surface_to_output(root_id, &left);
+    f.run();
+    f.run();
+    let child = Window::new(2);
+    let (_, child_id) =
+        f.create_popup(&comp, PopupBuilder::new(child, root, root_id).x(510).y(110));
+    f.testwl.move_surface_to_output(child_id, &right);
+    f.run();
+    f.run();
+    assert_eq!(
+        (
+            f.connection().window(child).dims.x,
+            f.connection().window(child).dims.y
+        ),
+        (510, 110)
+    );
+    f.testwl.move_output(&right, 1600, 200);
+    f.run();
+    f.run();
+    assert_eq!(
+        (
+            f.connection().window(child).dims.x,
+            f.connection().window(child).dims.y
+        ),
+        (510, 110)
+    );
+    f.testwl.move_output(&left, 650, 250);
+    f.run();
+    f.run();
+    assert_eq!(
+        (
+            f.connection().window(child).dims.x,
+            f.connection().window(child).dims.y
+        ),
+        (660, 260)
+    );
+    // A parent scale change must also update children without a new child configure.
+    f.testwl
+        .get_surface_data(root_id)
+        .unwrap()
+        .fractional
+        .as_ref()
+        .unwrap()
+        .preferred_scale(240);
+    f.run();
+    f.run();
+    assert_eq!(
+        (
+            f.connection().window(child).dims.x,
+            f.connection().window(child).dims.y
+        ),
+        (670, 270)
+    );
+}
+
+#[test]
+fn popup_coordinates_output_move_and_configure_in_one_dispatch() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.new_output(0, 0);
+    let (_, output) = f.new_output(500, 100);
+    let root = Window::new(1);
+    let (_, root_id) = f.create_toplevel(&comp, root);
+    f.testwl.move_surface_to_output(root_id, &output);
+    f.run();
+    f.run();
+    let child = Window::new(2);
+    let (_, child_id) =
+        f.create_popup(&comp, PopupBuilder::new(child, root, root_id).x(510).y(110));
+    f.testwl.move_surface_to_output(child_id, &output);
+    f.run();
+    f.run();
+    for configure_first in [true, false] {
+        if configure_first {
+            f.testwl.configure_toplevel(root_id, 80, 80, vec![]);
+        }
+        f.testwl.move_output(&output, 650, 250);
+        if !configure_first {
+            f.testwl.configure_toplevel(root_id, 80, 80, vec![]);
+        }
+        f.run();
+        f.run();
+        assert_eq!(
+            (
+                f.connection().window(root).dims.x,
+                f.connection().window(root).dims.y
+            ),
+            (650, 250)
+        );
+        assert_eq!(
+            (
+                f.connection().window(child).dims.x,
+                f.connection().window(child).dims.y
+            ),
+            (660, 260)
+        );
+        f.testwl.move_output(&output, 500, 100);
+        f.run();
+        f.run();
+    }
+}
+
+#[test]
+fn maximized_state_tracks_requests_and_configures() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+
+    f.satellite.set_maximized(win, SetState::Add);
+    f.run();
+    f.run();
+
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        data.toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized)
+    );
+
+    f.satellite.set_maximized(win, SetState::Remove);
+    f.run();
+    f.run();
+
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        !data
+            .toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized)
+    );
+
+    f.satellite.set_maximized(win, SetState::Toggle);
+    f.run();
+    f.run();
+
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        data.toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized)
+    );
+
+    f.satellite.set_maximized(win, SetState::Toggle);
+    f.run();
+    f.run();
+
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        !data
+            .toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized)
+    );
+
+    f.testwl
+        .configure_toplevel(id, 800, 600, vec![xdg_toplevel::State::Maximized]);
+    f.run();
+    f.run();
+    assert!(f.satellite.connection.windows[&win].maximized);
+
+    f.testwl.configure_toplevel(id, 800, 600, vec![]);
+    f.run();
+    f.run();
+    assert!(!f.satellite.connection.windows[&win].maximized);
+}
+
+#[test]
+fn toplevel_states_are_native_endian_words() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+    let data = f.testwl.get_surface_data(id).unwrap().toplevel();
+    // Unknown state values can contain a known state's byte.
+    let states = [0x0102_u32, u32::from(xdg_toplevel::State::Maximized)]
+        .into_iter()
+        .flat_map(u32::to_ne_bytes)
+        .collect();
+    data.toplevel.configure(100, 100, states);
+    f.testwl.dispatch();
+    f.run();
+    assert!(f.connection().windows[&win].maximized);
+    assert!(!f.connection().windows[&win].fullscreen);
+}
+
+#[test]
+fn initial_configure_honors_maximized_state() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    f.new_output(0, 0);
+    f.run();
+    let win = Window::new(2);
+
+    let data = WindowData {
+        mapped: true,
+        dims: WindowDims {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 1000,
+        },
+        fullscreen: false,
+        maximized: false,
+    };
+    f.new_window(win, false, data);
+
+    f.satellite.set_maximized(win, SetState::Add);
+
+    let (buffer, surface) = comp.create_surface();
+    f.map_window(&comp, win, &surface.obj, &buffer);
+    f.run();
+    f.run();
+
+    let id = f.check_new_surface();
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(data.toplevel().states, [xdg_toplevel::State::Maximized]);
+    assert!(f.connection().windows[&win].maximized);
+}
+
+#[test]
+fn state_toggles_before_configure() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+
+    for _ in 0..2 {
+        f.satellite.set_maximized(win, SetState::Toggle);
+        f.satellite.set_fullscreen(win, SetState::Toggle);
+    }
+    f.run();
+    f.run();
+    let states = &f.testwl.get_surface_data(id).unwrap().toplevel().states;
+    assert!(!states.contains(&xdg_toplevel::State::Maximized));
+    assert!(!states.contains(&xdg_toplevel::State::Fullscreen));
+    assert!(!f.connection().windows[&win].maximized);
+    assert!(!f.connection().windows[&win].fullscreen);
+
+    // A compositor-driven change is the starting point for the next request.
+    f.testwl
+        .configure_toplevel(id, 800, 600, vec![xdg_toplevel::State::Maximized]);
+    f.run();
+    f.satellite.set_maximized(win, SetState::Toggle);
+    f.run();
+    f.run();
+    assert!(!f.connection().windows[&win].maximized);
+}
+
+#[test]
+fn withdrawn_window_drops_cached_state() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (surface, _) = f.create_toplevel(&comp, win);
+    f.satellite.set_maximized(win, SetState::Add);
+    f.satellite.set_fullscreen(win, SetState::Add);
+    f.run();
+    f.run();
+    assert!(f.connection().windows[&win].maximized);
+    assert!(f.connection().windows[&win].fullscreen);
+
+    f.satellite.unmap_window(win);
+    surface.obj.destroy();
+    f.run();
+    let (buffer, surface) = comp.create_surface();
+    f.map_window(&comp, win, &surface.obj, &buffer);
+    f.run();
+    let id = f.check_new_surface();
+    let states = &f.testwl.get_surface_data(id).unwrap().toplevel().states;
+    assert!(!states.contains(&xdg_toplevel::State::Maximized));
+    assert!(!states.contains(&xdg_toplevel::State::Fullscreen));
+}
+
+#[test]
+fn maximized_rapid_toggles_and_idempotence() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+    let serial = f
+        .testwl
+        .get_surface_data(id)
+        .unwrap()
+        .xdg()
+        .last_configure_serial;
+
+    for _ in 0..5 {
+        f.satellite.set_maximized(win, SetState::Add);
+    }
+    f.run();
+    f.run();
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(data.xdg().last_configure_serial, serial + 1);
+    assert_eq!(
+        data.toplevel()
+            .states
+            .iter()
+            .filter(|&&s| s == xdg_toplevel::State::Maximized)
+            .count(),
+        1
+    );
+
+    for i in 0..4 {
+        f.satellite.set_maximized(win, SetState::Toggle);
+        f.run();
+        f.run();
+        let data = f.testwl.get_surface_data(id).unwrap();
+        let is_max = data
+            .toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized);
+        assert_eq!(is_max, i % 2 == 1);
+    }
+
+    for _ in 0..5 {
+        f.satellite.set_maximized(win, SetState::Remove);
+    }
+    f.run();
+    f.run();
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        !data
+            .toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Maximized)
+    );
 }

@@ -108,6 +108,7 @@ where
 struct WindowAttributes {
     accepts_input: bool,
     has_take_focus: bool,
+    is_menu: bool,
     override_redirect: bool,
     role: WindowRole,
     dims: WindowDims,
@@ -119,6 +120,7 @@ struct WindowAttributes {
     decorations: Option<Decorations>,
     transient_for: Option<x::Window>,
     fullscreen: bool,
+    maximized: bool,
 }
 
 impl WindowAttributes {
@@ -160,10 +162,18 @@ impl WindowData {
         &mut self,
         window: x::Window,
         offset: WindowOutputOffset,
+        role: Option<&SurfaceRole>,
         connection: &mut C,
     ) {
         log::trace!(target: "output_offset", "offset: {offset:?}");
         if offset == self.output_offset {
+            return;
+        }
+
+        // A popup can enter a different output from its parent. Keep the
+        // membership for scaling, but only the parent moves its X11 origin.
+        if matches!(role, Some(SurfaceRole::Popup(_))) {
+            self.output_offset = offset;
             return;
         }
 
@@ -255,15 +265,26 @@ struct PopupData {
     positioner: XdgPositioner,
     xdg: XdgSurfaceData,
     parent: x::Window,
+    position: PopupPosition,
+}
+
+#[derive(Debug, Copy, Clone)]
+struct PopupPosition {
+    // Preserve the exact X11 offsets when the compositor echoes a rounded request.
+    pixels: (i32, i32),
+    scale: f64,
+    // Logical offset from xdg_popup.configure, once xdg_surface.configure arrives.
+    configured: Option<(i32, i32)>,
 }
 
 struct PopupParentGeometry {
     dims: WindowDims,
+    scale: f64,
     titlebar_height: i32,
 }
 
 impl PopupParentGeometry {
-    fn new(dims: WindowDims, role: &SurfaceRole) -> Self {
+    fn new(dims: WindowDims, scale: f64, role: &SurfaceRole) -> Self {
         // The default xdg window geometry includes our negative-y titlebar
         // subsurface. X11 coordinates, on the other hand, start at the content.
         let titlebar_height = match role {
@@ -271,49 +292,69 @@ impl PopupParentGeometry {
                 .decoration
                 .satellite
                 .as_ref()
+                .filter(|d| d.will_draw_decorations(viewport_dimension(dims.width, scale)))
                 .map(|_| DecorationsDataSatellite::TITLEBAR_HEIGHT)
                 .unwrap_or(0),
             _ => 0,
         };
         Self {
             dims,
+            scale,
             titlebar_height,
         }
     }
 
-    fn offset(&self, dims: WindowDims, scale: f64) -> (i32, i32) {
+    fn position(
+        &self,
+        positioner: &XdgPositioner,
+        dims: WindowDims,
+        child_scale: f64,
+    ) -> PopupPosition {
         let x = i32::from(dims.x) - i32::from(self.dims.x);
         let y = i32::from(dims.y) - i32::from(self.dims.y);
-        (
-            (x as f64 / scale).round() as i32,
-            (y as f64 / scale).round() as i32 + self.titlebar_height,
-        )
+        let size = |n: u16, scale: f64| (f64::from(n) / scale).round().max(1.0) as i32;
+        positioner.set_offset(
+            (f64::from(x) / self.scale).round() as i32,
+            (f64::from(y) / self.scale).round() as i32 + self.titlebar_height,
+        );
+        positioner.set_size(
+            size(dims.width, child_scale),
+            size(dims.height, child_scale),
+        );
+        positioner.set_anchor_rect(
+            0,
+            0,
+            size(self.dims.width, self.scale),
+            size(self.dims.height, self.scale),
+        );
+        PopupPosition {
+            pixels: (x, y),
+            scale: self.scale,
+            configured: None,
+        }
     }
 
-    fn position(&self, positioner: &XdgPositioner, dims: WindowDims, scale: f64) {
-        let size = |n: u16| (f64::from(n) / scale).round().max(1.0) as i32;
-        let (x, y) = self.offset(dims, scale);
-        positioner.set_offset(x, y);
-        positioner.set_size(size(dims.width), size(dims.height));
-        positioner.set_anchor_rect(0, 0, size(self.dims.width), size(self.dims.height));
-    }
-
-    fn configured_position(&self, dims: WindowDims, scale: f64, x: i32, y: i32) -> (i32, i32) {
-        // Only SlideX/SlideY are enabled. Preserve the X11 pixel size and
-        // any unslid axis exactly, even if its logical offset was rounded.
-        let (requested_x, requested_y) = self.offset(dims, scale);
-        let axis = |requested, actual, parent: i16, original: i16, inset: i32| {
-            if requested == actual {
-                i32::from(original)
+    fn configured_position(&self, position: PopupPosition) -> Option<(i16, i16)> {
+        let (x, y) = position.configured?;
+        let axis = |parent: i16, actual: i32, inset: i32, pixels: i32| {
+            let logical = f64::from(actual) - f64::from(inset);
+            // SlideX and SlideY can change independently. An unslid axis
+            // keeps its exact pixel offset even as the parent moves.
+            let offset = if self.scale == position.scale
+                && logical == (f64::from(pixels) / self.scale).round()
+            {
+                pixels
             } else {
-                let position = f64::from(parent) + (f64::from(actual) - f64::from(inset)) * scale;
-                i32::from(position.round() as i16)
-            }
+                (logical * self.scale).round() as i32
+            };
+            i32::from(parent)
+                .saturating_add(offset)
+                .clamp(i16::MIN.into(), i16::MAX.into()) as i16
         };
-        (
-            axis(requested_x, x, self.dims.x, dims.x, 0),
-            axis(requested_y, y, self.dims.y, dims.y, self.titlebar_height),
-        )
+        Some((
+            axis(self.dims.x, x, 0, position.pixels.0),
+            axis(self.dims.y, y, self.titlebar_height, position.pixels.1),
+        ))
     }
 }
 
@@ -398,8 +439,14 @@ macro_rules! impl_event {
     }
 }
 
+struct DmabufParams {
+    client: c_dmabuf::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+    server: s_dmabuf::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+    pending: bool,
+}
+
 impl_event! {
-pub(crate) enum ObjectEvent {
+enum ObjectEvent {
     Surface(event::SurfaceEvents),
     Buffer(client::wl_buffer::Event),
     Seat(client::wl_seat::Event),
@@ -408,6 +455,7 @@ pub(crate) enum ObjectEvent {
     Touch(client::wl_touch::Event),
     Output(event::OutputEvent),
     Drm(wl_drm::client::wl_drm::Event),
+    DmabufParams(c_dmabuf::zwp_linux_buffer_params_v1::Event),
     DmabufFeedback(c_dmabuf::zwp_linux_dmabuf_feedback_v1::Event),
     RelativePointer(zwp_relative_pointer_v1::Event),
     LockedPointer(zwp_locked_pointer_v1::Event),
@@ -744,19 +792,6 @@ impl<C: XConnection> ServerState<C> {
             event.handle(target, self);
         }
 
-        let pending: Vec<_> = self
-            .world
-            .query_mut::<(&x::Window, &WindowData, &PendingWindowConfigure)>()
-            .into_iter()
-            .map(|(entity, (window, data, _))| (entity, *window, data.attrs.dims))
-            .collect();
-        for (entity, window, dims) in pending {
-            self.connection.set_window_dims(window, dims.into());
-            self.world
-                .remove_one::<PendingWindowConfigure>(entity)
-                .unwrap();
-        }
-
         if self.global_output_offset.x.owner.is_none()
             || self.global_output_offset.y.owner.is_none()
         {
@@ -785,6 +820,20 @@ impl<C: XConnection> ServerState<C> {
         }
 
         self.update_compositor_scaling_state();
+        self.sync_popup_coordinates();
+
+        let pending: Vec<_> = self
+            .world
+            .query_mut::<(&x::Window, &WindowData, &PendingWindowConfigure)>()
+            .into_iter()
+            .map(|(entity, (window, data, _))| (entity, *window, data.attrs.dims))
+            .collect();
+        for (entity, window, dims) in pending {
+            self.connection.set_window_dims(window, dims.into());
+            self.world
+                .remove_one::<PendingWindowConfigure>(entity)
+                .unwrap();
+        }
 
         {
             if let Some(FocusData {
@@ -1311,6 +1360,25 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         attrs.has_take_focus = has_take_focus;
     }
 
+    pub(crate) fn set_win_is_menu(&mut self, window: x::Window, is_menu: bool) {
+        let Some(id) = self.windows.get(&window).copied() else {
+            return;
+        };
+
+        let attrs = &mut self.world.get::<&mut WindowData>(id).unwrap().attrs;
+        attrs.is_menu = is_menu;
+    }
+
+    pub(crate) fn is_override_redirect(&self, window: x::Window) -> bool {
+        let Some(id) = self.windows.get(&window).copied() else {
+            return false;
+        };
+        let Ok(data) = self.world.get::<&WindowData>(id) else {
+            return false;
+        };
+        data.attrs.override_redirect
+    }
+
     pub(crate) fn set_size_hints(&mut self, window: x::Window, hints: WmNormalHints) {
         let Some(data) = self
             .windows
@@ -1356,6 +1424,22 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                 decoration.set_mode(decorations.into());
             }
             win.attrs.decorations = Some(decorations);
+        }
+    }
+
+    pub(crate) fn set_win_maximized(&mut self, window: x::Window, maximized: bool) {
+        if let Some(id) = self.windows.get(&window).copied()
+            && let Ok(mut win) = self.world.get::<&mut WindowData>(id)
+        {
+            win.attrs.maximized = maximized;
+        }
+    }
+
+    pub(crate) fn set_win_fullscreen(&mut self, window: x::Window, fullscreen: bool) {
+        if let Some(id) = self.windows.get(&window).copied()
+            && let Ok(mut win) = self.world.get::<&mut WindowData>(id)
+        {
+            win.attrs.fullscreen = fullscreen;
         }
     }
 
@@ -1435,18 +1519,25 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             return;
         }
 
-        let mut query = data.query::<(&SurfaceRole, &SurfaceScaleFactor)>();
+        // A nested popup can share its parent's archetype. Read the parent
+        // before borrowing the child's role mutably.
+        let parent = match data.get::<&SurfaceRole>().as_deref() {
+            Some(SurfaceRole::Popup(Some(popup))) => self.popup_parent_geometry(popup.parent),
+            _ => None,
+        };
+        let mut query = data.query::<(&mut SurfaceRole, &SurfaceScaleFactor)>();
         let Some((role, scale_factor)) = query.get() else {
             return;
         };
 
         match role {
             SurfaceRole::Popup(Some(popup)) => {
-                let Some(parent) = self.popup_parent_geometry(popup.parent) else {
+                let Some(parent) = parent else {
                     warn!("Not repositioning popup with a destroyed parent");
                     return;
                 };
-                parent.position(&popup.positioner, dims, scale_factor.0);
+                // Wait for the new configure before projecting the requested offset.
+                popup.position = parent.position(&popup.positioner, dims, scale_factor.0);
                 popup.popup.reposition(&popup.positioner, 0);
 
                 drop(query);
@@ -1505,6 +1596,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                 self.last_hovered.take();
             }
             win.mapped = false;
+            // A withdrawn XID can be reused with a different or absent _NET_WM_STATE.
+            win.attrs.maximized = false;
+            win.attrs.fullscreen = false;
         }
 
         if let Ok(mut role) = self.world.remove_one::<SurfaceRole>(entity.unwrap()) {
@@ -1518,66 +1612,77 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         self.last_focused_toplevel.unwrap_or(x::WINDOW_NONE)
     }
 
-    /// Run `f` on the mapped toplevel backing `window`, logging why we couldn't otherwise.
-    /// `action` is spliced into that log, e.g. "set fullscreen on".
-    fn with_toplevel(&self, window: x::Window, action: &str, f: impl FnOnce(&ToplevelData)) {
+    // Record requests even before the role exists. A second toggle can arrive
+    // before the compositor acknowledges the first.
+    fn set_toplevel_state(
+        &mut self,
+        window: x::Window,
+        state: super::xstate::SetState,
+        attribute: fn(&mut WindowAttributes) -> &mut bool,
+        send: impl FnOnce(&XdgToplevel, bool),
+    ) {
         let Some(data) = self
             .windows
             .get(&window)
             .copied()
             .and_then(|id| self.world.entity(id).ok())
         else {
-            warn!("Tried to {action} unknown window {window:?}");
+            warn!("Tried to change state of unknown window {window:?}");
             return;
         };
-
-        let Some(role) = data.get::<&SurfaceRole>() else {
-            warn!("Tried to {action} window without role: {window:?}");
+        let Some(mut win) = data.get::<&mut WindowData>() else {
             return;
         };
-
-        let SurfaceRole::Toplevel(Some(toplevel)) = &*role else {
-            warn!("Tried to {action} an unmapped toplevel or non toplevel: {window:?}");
+        let current = attribute(&mut win.attrs);
+        let requested = state.apply(*current);
+        if requested == *current {
             return;
-        };
-
-        f(toplevel);
+        }
+        *current = requested;
+        if let Some(SurfaceRole::Toplevel(Some(toplevel))) = data.get::<&SurfaceRole>().as_deref() {
+            send(&toplevel.toplevel, requested);
+        }
     }
 
-    pub fn set_fullscreen(&mut self, window: x::Window, state: super::xstate::SetState) {
-        use crate::xstate::SetState;
-        self.with_toplevel(window, "set fullscreen on", |toplevel| match state {
-            SetState::Add => toplevel.toplevel.set_fullscreen(None),
-            SetState::Remove => toplevel.toplevel.unset_fullscreen(),
-            SetState::Toggle => {
-                if toplevel.fullscreen {
-                    toplevel.toplevel.unset_fullscreen()
+    pub(crate) fn set_fullscreen(&mut self, window: x::Window, state: super::xstate::SetState) {
+        self.set_toplevel_state(
+            window,
+            state,
+            |attrs| &mut attrs.fullscreen,
+            |toplevel, fullscreen| {
+                if fullscreen {
+                    toplevel.set_fullscreen(None);
                 } else {
-                    toplevel.toplevel.set_fullscreen(None)
+                    toplevel.unset_fullscreen();
                 }
-            }
-        });
+            },
+        );
     }
 
-    pub fn set_maximized(&mut self, window: x::Window, state: super::xstate::SetState) {
-        use crate::xstate::SetState;
-        self.with_toplevel(window, "set maximized on", |toplevel| match state {
-            SetState::Add => toplevel.toplevel.set_maximized(),
-            SetState::Remove => toplevel.toplevel.unset_maximized(),
-            SetState::Toggle => {
-                if toplevel.maximized {
-                    toplevel.toplevel.unset_maximized()
+    pub(crate) fn set_maximized(&mut self, window: x::Window, state: super::xstate::SetState) {
+        self.set_toplevel_state(
+            window,
+            state,
+            |attrs| &mut attrs.maximized,
+            |toplevel, maximized| {
+                if maximized {
+                    toplevel.set_maximized();
                 } else {
-                    toplevel.toplevel.set_maximized()
+                    toplevel.unset_maximized();
                 }
-            }
-        });
+            },
+        );
     }
 
-    pub fn minimize_window(&mut self, window: x::Window) {
-        self.with_toplevel(window, "minimize", |toplevel| {
-            toplevel.toplevel.set_minimized()
-        });
+    pub(crate) fn minimize_window(&mut self, window: x::Window) {
+        if let Some(&id) = self.windows.get(&window)
+            && let Ok(role) = self.world.get::<&SurfaceRole>(id)
+            && let SurfaceRole::Toplevel(Some(toplevel)) = &*role
+        {
+            toplevel.toplevel.set_minimized();
+        } else {
+            warn!("Tried to minimize a window without a mapped toplevel: {window:?}");
+        }
     }
 
     pub(crate) fn set_transient_for(&mut self, window: x::Window, parent: Option<x::Window>) {
@@ -1803,11 +1908,13 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                 (data.attrs.group == Some(group) && matches!(role, SurfaceRole::Toplevel(Some(_))))
                     .then_some(*parent)
             });
-            if let Some(parent) = members.next()
-                && members.next().is_none()
-            {
-                return Some(parent);
-            }
+            // A known group must not fall back to a different application.
+            // If several or no group toplevels are usable, leave this utility
+            // independent instead of guessing which main window owns it.
+            return match (members.next(), members.next()) {
+                (Some(parent), None) => Some(parent),
+                _ => None,
+            };
         }
         [self.last_hovered, self.last_focused_toplevel]
             .into_iter()
@@ -1820,7 +1927,8 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
     fn create_role_window(&mut self, window: x::Window, entity: Entity) -> bool {
         let xdg_surface;
         let mut popup_for = None;
-        let mut fullscreen = false;
+        let fullscreen;
+        let maximized;
         let splash;
 
         {
@@ -1844,29 +1952,33 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             splash = window_data.attrs.role == WindowRole::Splash;
 
             let (width, height) = (window_data.attrs.dims.width, window_data.attrs.dims.height);
-            for (output, dimensions) in self.world.query::<&OutputDimensions>().iter() {
-                let size = if self.compositor_scaling && dimensions.logical_size.is_some() {
-                    dimensions.x11_logical_size(self)
-                } else {
-                    dimensions.x11_mode_size(output, self)
-                };
-                if size == (i32::from(width), i32::from(height)) {
-                    fullscreen = true;
-                    popup_for = None;
-                    break;
-                }
-            }
-            if window_data.attrs.fullscreen {
-                fullscreen = true;
-                popup_for = None;
-            }
+            maximized = window_data.attrs.maximized;
+            // A maximized window may already cover the entire output.
+            fullscreen = window_data.attrs.fullscreen
+                || (!maximized
+                    && self.world.query::<&OutputDimensions>().iter().any(
+                        |(output, dimensions)| {
+                            let size =
+                                if self.compositor_scaling && dimensions.logical_size.is_some() {
+                                    dimensions.x11_logical_size(self)
+                                } else {
+                                    dimensions.x11_mode_size(output, self)
+                                };
+                            size == (i32::from(width), i32::from(height))
+                        },
+                    ));
+        }
+
+        if fullscreen {
+            popup_for = None;
+            self.set_win_fullscreen(window, true);
         }
 
         let (role, is_toplevel) = if let Some(parent) = popup_for {
             let data = self.create_popup(entity, xdg_surface, parent);
             (SurfaceRole::Popup(Some(data)), false)
         } else {
-            let data = self.create_toplevel(entity, xdg_surface, fullscreen, splash);
+            let data = self.create_toplevel(entity, xdg_surface, fullscreen, maximized, splash);
             (SurfaceRole::Toplevel(Some(data)), true)
         };
 
@@ -1895,11 +2007,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         entity: Entity,
         xdg: XdgSurface,
         fullscreen: bool,
+        maximized: bool,
         splash: bool,
     ) -> ToplevelData {
         let window = self.world.get::<&WindowData>(entity).unwrap();
         debug!(
-            "creating toplevel for {:?} fullscreen: {fullscreen:?}",
+            "creating toplevel for {:?} fullscreen: {fullscreen:?} maximized: {maximized:?}",
             *self.world.get::<&x::Window>(entity).unwrap()
         );
 
@@ -1928,6 +2041,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             toplevel.set_title(title.name().to_string());
         }
 
+        if maximized {
+            toplevel.set_maximized();
+        }
         if fullscreen {
             toplevel.set_fullscreen(None);
         }
@@ -1972,7 +2088,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         }
 
         if let Some(parent) = window.attrs.transient_for {
-            // TODO: handle transient_for window not being mapped/not a toplevel
+            // xdg-shell only accepts mapped toplevels as transient parents.
             'b: {
                 let Some(parent_id) = self.windows.get(&parent).copied() else {
                     warn!(
@@ -2040,11 +2156,60 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         data
     }
 
+    fn sync_popup_coordinates(&mut self) {
+        let mut remaining = self
+            .world
+            .query::<(&x::Window, &SurfaceRole)>()
+            .iter()
+            .filter_map(|(entity, (window, role))| {
+                let SurfaceRole::Popup(Some(popup)) = role else {
+                    return None;
+                };
+                Some((entity, *window, popup.parent, popup.position))
+            })
+            .collect::<Vec<_>>();
+        // A popup can parent another popup. Resolve parent frames before their
+        // descendants, independent of the ECS or output iteration order.
+        while !remaining.is_empty() {
+            let parents = remaining
+                .iter()
+                .map(|(_, window, _, _)| *window)
+                .collect::<HashSet<_>>();
+            let before = remaining.len();
+            remaining.retain(|(entity, _, parent, position)| {
+                if parents.contains(parent) {
+                    return true;
+                }
+                let Some((x, y)) = self
+                    .popup_parent_geometry(*parent)
+                    .and_then(|frame| frame.configured_position(*position))
+                else {
+                    return false;
+                };
+                let mut data = self.world.get::<&mut WindowData>(*entity).unwrap();
+                let dims = &mut data.attrs.dims;
+                if (dims.x, dims.y) != (x, y) {
+                    (dims.x, dims.y) = (x, y);
+                    drop(data);
+                    self.world
+                        .insert_one(*entity, PendingWindowConfigure)
+                        .unwrap();
+                }
+                false
+            });
+            if remaining.len() == before {
+                warn!("Cannot resolve cyclic popup coordinate parents");
+                break;
+            }
+        }
+    }
+
     fn popup_parent_geometry(&self, parent: x::Window) -> Option<PopupParentGeometry> {
         let id = *self.windows.get(&parent)?;
         let dims = self.world.get::<&WindowData>(id).ok()?.attrs.dims;
         let role = self.world.get::<&SurfaceRole>(id).ok()?;
-        Some(PopupParentGeometry::new(dims, &role))
+        let scale = self.world.get::<&SurfaceScaleFactor>(id).ok()?.0;
+        Some(PopupParentGeometry::new(dims, scale, &role))
     }
 
     fn create_popup(&mut self, entity: Entity, xdg: XdgSurface, parent: x::Window) -> PopupData {
@@ -2070,7 +2235,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             (
                 window.attrs.dims,
                 parent_scale.0,
-                PopupParentGeometry::new(parent_window.attrs.dims, parent_role),
+                PopupParentGeometry::new(parent_window.attrs.dims, parent_scale.0, parent_role),
                 parent_role.xdg().unwrap().surface.clone(),
                 *x_window,
             )
@@ -2085,7 +2250,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         );
 
         let positioner = self.xdg_wm_base.create_positioner(&self.qh, ());
-        parent_geometry.position(&positioner, window_dims, initial_scale);
+        let position = parent_geometry.position(&positioner, window_dims, initial_scale);
         positioner.set_anchor(Anchor::TopLeft);
         positioner.set_gravity(Gravity::BottomRight);
         positioner
@@ -2095,6 +2260,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         PopupData {
             popup,
             positioner,
+            position,
             xdg: XdgSurfaceData {
                 surface: xdg,
                 configured: false,

@@ -42,10 +42,9 @@ impl XState {
     }
 }
 
-/// The DPI consider 1x scale by X11.
+/// X11 uses 96 DPI at scale 1.
 const DEFAULT_DPI: i32 = 96;
-/// I don't know why, but the DPI related xsettings seem to
-/// divide the DPI by 1024.
+/// Xsettings stores DPI in units of 1/1024.
 const DPI_SCALE_FACTOR: i32 = 1024;
 
 const XFT_DPI: &str = "Xft/DPI";
@@ -187,7 +186,7 @@ impl Settings {
             });
     }
 
-    fn xft_dpi(&self) -> i32 {
+    pub(super) fn xft_dpi(&self) -> i32 {
         let setting = self.settings.get(XFT_DPI).unwrap();
         (setting.value as f64 / DPI_SCALE_FACTOR as f64).round() as i32
     }

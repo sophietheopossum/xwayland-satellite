@@ -230,20 +230,42 @@ impl Fixture {
     }
 
     #[track_caller]
-    fn expect_primary_output(&mut self, conn: &Connection, expected: xcb::randr::Output) {
+    fn expect_x11<T: PartialEq + std::fmt::Debug>(&mut self, expected: T, read: impl Fn() -> T) {
         let start = Instant::now();
         loop {
             self.testwl.dispatch();
-            let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
-            if reply.output() == expected {
+            let actual = read();
+            if actual == expected || start.elapsed() >= Duration::from_secs(2) {
+                assert_eq!(actual, expected);
                 return;
-            }
-            if start.elapsed() >= Duration::from_secs(2) {
-                assert_eq!(reply.output(), expected);
             }
             let timeout = timespec_from_millis(5);
             poll(&mut [self.pollfd.clone()], Some(&timeout)).unwrap();
         }
+    }
+
+    #[track_caller]
+    fn expect_primary_output(&mut self, conn: &Connection, expected: xcb::randr::Output) {
+        self.expect_x11(expected, || {
+            conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root })
+                .output()
+        });
+    }
+
+    #[track_caller]
+    fn expect_focus(&mut self, conn: &Connection, expected: x::Window) {
+        self.expect_x11((expected, vec![expected]), || {
+            let focus = conn.get_reply(&x::GetInputFocus {}).focus();
+            let active = conn.get_reply(&x::GetProperty {
+                delete: false,
+                window: conn.root,
+                property: conn.atoms.net_active_window,
+                r#type: x::ATOM_WINDOW,
+                long_offset: 0,
+                long_length: 1,
+            });
+            (focus, active.value::<x::Window>().to_vec())
+        });
     }
 
     fn configure_and_verify_new_toplevel(
@@ -388,33 +410,23 @@ impl Fixture {
             .unwrap()
             .logical_size(1000, 1000);
         output.done();
-        self.dispatch_until_quiet();
-    }
-
-    fn dispatch_until_quiet(&mut self) {
-        // An output-only DPI update can finish through X11 properties without
-        // producing another Wayland request while no surfaces are mapped.
-        self.testwl.dispatch();
-        let mut fds = [self.pollfd.clone()];
-        let timeout = timespec_from_millis(50);
-        while poll(&mut fds, Some(&timeout)).unwrap() > 0 {
-            self.testwl.dispatch();
-            self.pollfd.clear_revents();
-        }
+        self.wait_and_dispatch();
     }
 }
 
 xcb::atoms_struct! {
     struct Atoms {
         wm_protocols => b"WM_PROTOCOLS",
+        wm_take_focus => b"WM_TAKE_FOCUS",
         net_active_window => b"_NET_ACTIVE_WINDOW",
         net_client_list => b"_NET_CLIENT_LIST",
         net_client_list_stacking => b"_NET_CLIENT_LIST_STACKING",
         wm_delete_window => b"WM_DELETE_WINDOW",
         net_wm_state => b"_NET_WM_STATE",
+        fullscreen => b"_NET_WM_STATE_FULLSCREEN",
+        maximized_vert => b"_NET_WM_STATE_MAXIMIZED_VERT",
+        maximized_horz => b"_NET_WM_STATE_MAXIMIZED_HORZ",
         skip_taskbar => b"_NET_WM_STATE_SKIP_TASKBAR",
-        maximized_vert => b"_NET_WM_STATE_MAXIMIZED_VERT" only_if_exists = false,
-        maximized_horz => b"_NET_WM_STATE_MAXIMIZED_HORZ" only_if_exists = false,
         wm_change_state => b"WM_CHANGE_STATE" only_if_exists = false,
         transient_for => b"WM_TRANSIENT_FOR",
         clipboard => b"CLIPBOARD",
@@ -799,6 +811,17 @@ impl Connection {
             event,
         })
         .unwrap();
+    }
+
+    fn net_wm_state(&self, window: x::Window) -> x::GetPropertyReply {
+        self.get_reply(&x::GetProperty {
+            delete: false,
+            window,
+            property: self.atoms.net_wm_state,
+            r#type: x::ATOM_ANY,
+            long_offset: 0,
+            long_length: 4096,
+        })
     }
 
     fn get_xsettings(&self) -> Settings {
@@ -1310,83 +1333,40 @@ fn synthetic_configure_request_preserves_override_redirect() {
 #[test]
 fn input_focus() {
     let mut f = Fixture::new();
-    let mut connection = Connection::new(&f.display);
+    let mut conn = Connection::new(&f.display);
+    let win1 = conn.new_window(conn.root, 0, 0, 20, 20, false);
+    let surface1 = f.map_as_toplevel(&mut conn, win1);
+    f.expect_focus(&conn, win1);
+    let win2 = conn.new_window(conn.root, 0, 0, 20, 20, false);
+    let surface2 = f.map_as_toplevel(&mut conn, win2);
+    f.expect_focus(&conn, win2);
 
-    let wm_state = connection.atoms.wm_state;
-
-    let conn = std::cell::RefCell::new(&mut connection);
-    let check_focus = |win: x::Window| {
-        let connection = conn.borrow();
-        let focus = connection.get_reply(&x::GetInputFocus {}).focus();
-        assert_eq!(win, focus);
-
-        let reply = connection.get_reply(&x::GetProperty {
+    // Some fullscreen clients minimize themselves when they lose focus.
+    let wm_state = conn.atoms.wm_state;
+    conn.set_property(win1, wm_state, wm_state, &[WmState::Iconic as u32, 0]);
+    f.testwl.focus_toplevel(surface1);
+    f.expect_focus(&conn, win1);
+    f.expect_x11(Some(WmState::Normal), || {
+        conn.get_reply(&x::GetProperty {
             delete: false,
-            window: connection.root,
-            property: connection.atoms.net_active_window,
-            r#type: x::ATOM_WINDOW,
+            window: win1,
+            property: wm_state,
+            r#type: wm_state,
             long_offset: 0,
             long_length: 1,
-        });
-
-        assert_eq!(&[win], reply.value::<x::Window>());
-    };
-
-    let mut create_win = || {
-        let mut connection = conn.borrow_mut();
-        let win = connection.new_window(connection.root, 0, 0, 20, 20, false);
-        connection.map_window(win);
-        f.wait_and_dispatch();
-        let surface = f
-            .testwl
-            .last_created_surface_id()
-            .expect("No surface created!");
-        f.configure_and_verify_new_toplevel(&mut connection, win, surface);
-        (win, surface)
-    };
-
-    let (win1, surface1) = create_win();
-    check_focus(win1);
-    let (win2, surface2) = create_win();
-    check_focus(win2);
-
-    // Simulate exclusive fullscreen clients that set window state to mimized on focus loss
-    conn.borrow()
-        .set_property(win1, wm_state, wm_state, &[WmState::Iconic as u32, 0]);
-
-    f.testwl.focus_toplevel(surface1);
-    // Seems the event doesn't get caught by wait_and_dispatch...
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    check_focus(win1);
-    assert_eq!(
-        conn.borrow()
-            .get_reply(&x::GetProperty {
-                delete: false,
-                window: win1,
-                property: wm_state,
-                r#type: wm_state,
-                long_offset: 0,
-                long_length: 1,
-            })
-            .value::<u32>()
-            .first()
-            .and_then(|state| WmState::try_from(*state).ok()),
-        Some(WmState::Normal)
-    );
+        })
+        .value::<u32>()
+        .first()
+        .and_then(|state| WmState::try_from(*state).ok())
+    });
 
     f.testwl.unfocus_toplevel();
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    check_focus(x::WINDOW_NONE);
-
+    f.expect_focus(&conn, x::WINDOW_NONE);
     f.testwl.focus_toplevel(surface2);
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    check_focus(win2);
-
-    conn.borrow().destroy_window(win2);
-    f.wait_and_dispatch();
-    check_focus(x::WINDOW_NONE);
-
-    f.wm_delete_window(&mut connection, win1, surface1);
+    f.expect_focus(&conn, win2);
+    conn.destroy_window(win2);
+    f.expect_focus(&conn, x::WINDOW_NONE);
+    f.wm_delete_window(&mut conn, win1, surface1);
 }
 
 #[test]
@@ -1469,7 +1449,7 @@ fn activation_x11_to_x11() {
     let surface2 = f.map_as_toplevel(&mut connection, window2);
 
     f.testwl.focus_toplevel(surface2);
-    std::thread::sleep(Duration::from_millis(10));
+    f.expect_focus(&connection, window2);
     connection.send_client_message(&x::ClientMessageEvent::new(
         window1,
         connection.atoms.net_active_window,
@@ -1478,6 +1458,240 @@ fn activation_x11_to_x11() {
     f.wait_and_dispatch();
 
     assert_eq!(f.testwl.get_focused(), Some(surface1));
+}
+
+#[test]
+fn keyboard_focus_tracks_wm_protocols_changes() {
+    let mut f = Fixture::new();
+    let mut conn = Connection::new(&f.display);
+    let window = conn.new_window(conn.root, 0, 0, 80, 60, false);
+    conn.set_property(
+        window,
+        x::ATOM_ATOM,
+        conn.atoms.wm_protocols,
+        &[conn.atoms.wm_take_focus],
+    );
+    let id = f.map_as_toplevel(&mut conn, window);
+    let check_take_focus = |conn: &mut Connection| {
+        let xcb::Event::X(x::Event::ClientMessage(event)) = conn.await_event() else {
+            panic!("expected WM_TAKE_FOCUS");
+        };
+        assert_eq!(event.window(), window);
+        assert_eq!(event.r#type(), conn.atoms.wm_protocols);
+        assert!(
+            matches!(event.data(), x::ClientMessageData::Data32(data) if data[0] == conn.atoms.wm_take_focus.resource_id())
+        );
+    };
+    check_take_focus(&mut conn);
+    conn.send_and_check_request(&x::DeleteProperty {
+        window,
+        property: conn.atoms.wm_protocols,
+    })
+    .unwrap();
+    f.wait_and_dispatch();
+    f.testwl.focus_toplevel(id);
+    f.wait_and_dispatch();
+    assert!(conn.poll_for_event().unwrap().is_none());
+    conn.set_property(
+        window,
+        x::ATOM_ATOM,
+        conn.atoms.wm_protocols,
+        &[conn.atoms.wm_take_focus],
+    );
+    f.wait_and_dispatch();
+    f.testwl.focus_toplevel(id);
+    check_take_focus(&mut conn);
+}
+
+#[test]
+fn managed_menu_keeps_focus_on_its_parent() {
+    let mut f = Fixture::new();
+    let mut conn = Connection::new(&f.display);
+    let parent = conn.new_window(conn.root, 0, 0, 80, 60, false);
+    f.map_as_toplevel(&mut conn, parent);
+    let menu = conn.new_window(conn.root, 0, 0, 20, 20, false);
+    conn.set_property(
+        menu,
+        x::ATOM_ATOM,
+        conn.atoms.win_type,
+        &[conn.atoms.win_type_popup_menu],
+    );
+    conn.set_property(menu, x::ATOM_WM_HINTS, x::ATOM_WM_HINTS, &[1u32, 1]);
+    f.map_as_popup(&mut conn, menu);
+    assert_eq!(conn.get_reply(&x::GetInputFocus {}).focus(), parent);
+}
+
+#[test]
+fn malformed_window_properties_do_not_interrupt_mapping() {
+    let mut f = Fixture::new();
+    let mut conn = Connection::new(&f.display);
+    let window = conn.new_window(conn.root, 0, 0, 80, 60, false);
+    conn.set_property(
+        window,
+        x::ATOM_WM_SIZE_HINTS,
+        x::ATOM_WM_NORMAL_HINTS,
+        &[0x30u32],
+    );
+    conn.set_property(window, x::ATOM_WM_HINTS, x::ATOM_WM_HINTS, &[0x41u32]);
+    conn.set_property(
+        window,
+        conn.atoms.motif_wm_hints,
+        conn.atoms.motif_wm_hints,
+        &[0x03u32],
+    );
+    conn.set_property(window, x::ATOM_ATOM, conn.atoms.win_type, b"wrong format");
+    let id = f.map_as_toplevel(&mut conn, window);
+    conn.set_property(window, x::ATOM_STRING, x::ATOM_WM_NAME, &[123u32]);
+    conn.set_property(window, x::ATOM_WM_HINTS, x::ATOM_WM_HINTS, b"wrong format");
+    f.wait_and_dispatch();
+    conn.set_property(window, x::ATOM_STRING, x::ATOM_WM_NAME, b"valid");
+    f.wait_and_dispatch();
+    let data = f.testwl.get_surface_data(id).unwrap().toplevel();
+    assert_eq!(data.title.as_deref(), Some("valid"));
+    assert_eq!((data.min_size, data.max_size), (None, None));
+}
+
+#[test]
+fn unmap_tolerates_an_empty_active_window() {
+    let mut f = Fixture::new();
+    let mut conn = Connection::new(&f.display);
+    let window = conn.new_window(conn.root, 0, 0, 80, 60, false);
+    f.map_as_toplevel(&mut conn, window);
+    conn.set_property::<x::Window>(conn.root, x::ATOM_WINDOW, conn.atoms.net_active_window, &[]);
+    conn.unmap_window(window);
+    f.wait_and_dispatch();
+    let next = conn.new_window(conn.root, 0, 0, 80, 60, false);
+    f.map_as_toplevel(&mut conn, next);
+    assert_eq!(conn.get_reply(&x::GetInputFocus {}).focus(), next);
+}
+
+#[test]
+fn override_redirect_unmap_releases_property_events() {
+    let mut f = Fixture::new();
+    let conn = Connection::new(&f.display);
+    let window = conn.new_window(conn.root, 0, 0, 80, 60, true);
+    conn.map_window(window);
+    f.wait_and_dispatch();
+    let mapped = conn.get_reply(&x::GetWindowAttributes { window });
+    assert!(
+        mapped
+            .all_event_masks()
+            .contains(x::EventMask::PROPERTY_CHANGE)
+    );
+    conn.unmap_window(window);
+    f.wait_and_dispatch();
+    let attrs = conn.get_reply(&x::GetWindowAttributes { window });
+    assert!(
+        !attrs
+            .all_event_masks()
+            .contains(x::EventMask::PROPERTY_CHANGE)
+    );
+    let state = conn.get_reply(&x::GetProperty {
+        delete: false,
+        window,
+        property: conn.atoms.wm_state,
+        r#type: x::ATOM_ANY,
+        long_offset: 0,
+        long_length: 2,
+    });
+    assert_eq!(state.r#type(), x::ATOM_NONE);
+}
+
+#[test]
+fn net_wm_state_preserves_unrelated_atoms_and_applies_paired_toggles_once() {
+    let mut f = Fixture::new();
+    let conn = Connection::new(&f.display);
+    let window = conn.new_window(conn.root, 0, 0, 80, 60, false);
+    let a = &conn.atoms;
+    conn.set_property(
+        window,
+        x::ATOM_ATOM,
+        a.net_wm_state,
+        &[
+            a.skip_taskbar,
+            a.maximized_vert,
+            a.maximized_horz,
+            a.fullscreen,
+        ],
+    );
+    conn.map_window(window);
+    f.wait_and_dispatch();
+    let id = f.testwl.last_created_surface_id().unwrap();
+    let states = &f.testwl.get_surface_data(id).unwrap().toplevel().states;
+    assert!(states.contains(&xdg_toplevel::State::Fullscreen));
+    assert!(states.contains(&xdg_toplevel::State::Maximized));
+
+    let change = |action, first: x::Atom, second: x::Atom| {
+        conn.send_client_message(&x::ClientMessageEvent::new(
+            window,
+            a.net_wm_state,
+            x::ClientMessageData::Data32([action, first.resource_id(), second.resource_id(), 1, 0]),
+        ));
+    };
+    change(0, a.fullscreen, x::ATOM_NONE);
+    f.wait_and_dispatch();
+    assert_eq!(
+        conn.net_wm_state(window).value::<x::Atom>(),
+        &[a.skip_taskbar, a.maximized_vert, a.maximized_horz]
+    );
+    change(2, a.maximized_horz, a.maximized_vert);
+    f.wait_and_dispatch();
+    assert_eq!(
+        conn.net_wm_state(window).value::<x::Atom>(),
+        &[a.skip_taskbar]
+    );
+    // xdg-shell has one maximization state for both axes.
+    change(1, a.maximized_horz, x::ATOM_NONE);
+    f.wait_and_dispatch();
+    assert_eq!(
+        conn.net_wm_state(window).value::<x::Atom>(),
+        &[a.skip_taskbar, a.maximized_vert, a.maximized_horz]
+    );
+}
+
+#[test]
+fn net_wm_state_keeps_malformed_properties_intact() {
+    let mut f = Fixture::new();
+    let mut conn = Connection::new(&f.display);
+    let window = conn.new_window(conn.root, 0, 0, 80, 60, false);
+    conn.set_property(
+        window,
+        x::ATOM_ATOM,
+        conn.atoms.net_wm_state,
+        b"wrong format",
+    );
+    let id = f.map_as_toplevel(&mut conn, window);
+    for (ty, state) in [
+        (x::ATOM_ATOM, xdg_toplevel::State::Maximized),
+        (x::ATOM_STRING, xdg_toplevel::State::Fullscreen),
+    ] {
+        conn.set_property(window, ty, conn.atoms.net_wm_state, b"wrong format");
+        f.testwl.configure_toplevel(id, 120, 90, vec![state]);
+        f.wait_and_dispatch();
+        let reply = conn.net_wm_state(window);
+        assert_eq!(reply.r#type(), ty);
+        assert_eq!(reply.value::<u8>(), b"wrong format");
+    }
+}
+
+#[test]
+fn net_wm_state_never_replaces_a_partial_read() {
+    let mut f = Fixture::new();
+    let mut conn = Connection::new(&f.display);
+    let window = conn.new_window(conn.root, 0, 0, 80, 60, false);
+    let id = f.map_as_toplevel(&mut conn, window);
+    let mut states = vec![conn.atoms.skip_taskbar; 1024];
+    states.push(conn.atoms.fullscreen);
+    conn.set_property(window, x::ATOM_ATOM, conn.atoms.net_wm_state, &states);
+    f.testwl
+        .configure_toplevel(id, 120, 90, vec![xdg_toplevel::State::Maximized]);
+    f.wait_and_dispatch();
+    let reply = conn.net_wm_state(window);
+    assert_eq!(
+        reply.value::<x::Atom>().last(),
+        Some(&conn.atoms.fullscreen)
+    );
+    assert_eq!(reply.value::<x::Atom>(), states);
 }
 
 #[test]
@@ -1701,7 +1915,8 @@ fn copy_from_wayland() {
         long_length: 10,
     });
     let targets: &[x::Atom] = reply.value();
-    assert_eq!(targets.len(), 2);
+    assert_eq!(targets.len(), 3);
+    assert!(targets.contains(&connection.atoms.targets));
 
     for testwl::PasteData { mime_type, data } in offer {
         let atom = connection
@@ -1713,7 +1928,6 @@ fn copy_from_wayland() {
         assert_ne!(atom, x::ATOM_NONE);
         assert!(targets.contains(&atom));
 
-        std::thread::sleep(std::time::Duration::from_millis(50));
         connection
             .send_and_check_request(&x::ConvertSelection {
                 requestor: window,
@@ -1749,6 +1963,17 @@ fn copy_from_wayland() {
 
 #[test]
 fn incr_copy_from_wayland() {
+    check_incr_owner_change(false, false);
+}
+#[test]
+fn selection_clear_while_reading_wayland_offer() {
+    check_incr_owner_change(true, false);
+}
+#[test]
+fn selection_clear_during_incr() {
+    check_incr_owner_change(false, true);
+}
+fn check_incr_owner_change(before_read: bool, after_notify: bool) {
     const BYTES: usize = 3000;
     let mut f = Fixture::new();
     let mut connection = Connection::new(&f.display);
@@ -1800,7 +2025,8 @@ fn incr_copy_from_wayland() {
         long_length: 10,
     });
     let targets: &[x::Atom] = reply.value();
-    assert_eq!(targets.len(), 1);
+    assert_eq!(targets.len(), 2);
+    assert!(targets.contains(&connection.atoms.targets));
 
     let offer_data = offer.pop().unwrap();
     let (mime_type, data) = (offer_data.mime_type, offer_data.data);
@@ -1813,6 +2039,7 @@ fn incr_copy_from_wayland() {
     assert_ne!(atom, x::ATOM_NONE);
     assert!(targets.contains(&atom));
 
+    let delayed = before_read.then(|| f.testwl.hold_next_clipboard_pipe());
     connection
         .send_and_check_request(&x::ConvertSelection {
             requestor: window,
@@ -1823,6 +2050,17 @@ fn incr_copy_from_wayland() {
         })
         .unwrap();
 
+    let change_owner = |connection: &mut Connection| {
+        connection.set_selection_owner(window, connection.atoms.clipboard);
+        let request = connection.await_selection_request();
+        assert_eq!(request.target(), connection.atoms.targets);
+    };
+    if let Some(delayed) = delayed {
+        f.wait_and_dispatch();
+        let pipe = delayed.try_recv().unwrap();
+        change_owner(&mut connection);
+        std::io::PipeWriter::from(pipe).write_all(&data).unwrap();
+    }
     f.wait_and_dispatch();
     let request = connection.await_selection_notify();
     assert_eq!(request.requestor(), window);
@@ -1830,6 +2068,9 @@ fn incr_copy_from_wayland() {
     assert_eq!(request.target(), atom);
     assert_eq!(request.property(), dest1_atom);
 
+    if after_notify {
+        change_owner(&mut connection);
+    }
     connection.get_property_change_events(window);
     let reply = connection.get_reply(&x::GetProperty {
         delete: true,
@@ -1847,7 +2088,7 @@ fn incr_copy_from_wayland() {
     assert_eq!(delete_property.state(), x::Property::Delete);
     assert_eq!(delete_property.atom(), dest1_atom);
 
-    for (idx, chunk) in data.chunks(500).chain([]).enumerate() {
+    for (idx, chunk) in data.chunks(500).chain(std::iter::once(&[][..])).enumerate() {
         let new_property = connection.await_property_notify();
         assert_eq!(new_property.state(), x::Property::NewValue, "chunk {idx}");
         assert_eq!(new_property.atom(), dest1_atom, "chunk {idx}");
@@ -1895,11 +2136,10 @@ fn unplugging_an_entered_output_moves_the_x11_window() {
     assert_eq!(geometry().x(), 0);
 }
 
-// TODO: this test doesn't actually match real behavior for some reason...
+// This fixture checks surface-local coordinates with wl_output only.
 #[test]
 fn different_output_position() {
     let mut f = Fixture::new();
-    //f.testwl.enable_xdg_output_manager();
     let mut connection = Connection::new(&f.display);
 
     let window = connection.new_window(connection.root, 0, 0, 200, 200, false);
@@ -1921,7 +2161,6 @@ fn different_output_position() {
     assert_eq!(reply.win_y(), 10);
 
     let output = f.create_output(100, 0);
-    //f.testwl.move_xdg_output(&output, 100, 0);
     f.testwl.move_surface_to_output(surface, &output);
     f.testwl.move_pointer_to(surface, 150.0, 12.0);
     f.wait_and_dispatch();
@@ -2129,6 +2368,9 @@ fn primary_output() {
         .find(|o| ![output1, output2].contains(o))
         .unwrap();
     f.expect_primary_output(&conn, output3);
+
+    f.testwl.unfocus_toplevel();
+    f.expect_primary_output(&conn, xcb::randr::Output::none());
 }
 
 #[test]
@@ -2875,7 +3117,10 @@ fn xsettings_fractional_scale() {
 
     // Output DPI must reach XSETTINGS before any surface enters the monitor.
     f.set_fractional_output_scale(&output, 1.5);
-    assert_eq!(connection.get_xsettings().data["Xft/DPI"].value, 144 * 1024);
+    let reply = connection.await_property_notify();
+    assert_eq!(reply.atom(), connection.atoms.xsettings_setting);
+    let initial = connection.get_xsettings();
+    assert_eq!(initial.data["Xft/DPI"].value, 144 * 1024);
 
     let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
     let surface = f.map_as_toplevel_with_scale(&mut connection, window, 1.5);
@@ -2910,13 +3155,16 @@ fn xsettings_fractional_scale() {
     fractional.preferred_scale(300); // 2.5 scale
     f.wait_and_dispatch();
 
-    // Surface preferences size the viewport, not the global X11 settings.
+    // Only an output DPI change should publish new X11 settings.
     let settings = connection.get_xsettings();
+    assert_eq!(settings.serial, initial.serial);
     assert_eq!(settings.data["Xft/DPI"].value, 144 * 1024);
     assert_eq!(settings.data["Gdk/WindowScalingFactor"].value, 1);
     assert_eq!(settings.data["Gdk/UnscaledDPI"].value, 144 * 1024);
 
     f.set_fractional_output_scale(&output, 2.5);
+    let reply = connection.await_property_notify();
+    assert_eq!(reply.atom(), connection.atoms.xsettings_setting);
 
     let settings = connection.get_xsettings();
     assert_eq!(
@@ -2928,6 +3176,13 @@ fn xsettings_fractional_scale() {
         settings.data["Gdk/UnscaledDPI"].value,
         (2.5 / 2.0 * 96_f64 * 1024_f64).round() as i32
     );
+}
+
+#[test]
+fn xft_dpi_is_available_before_the_first_output() {
+    let f = Fixture::new();
+    let conn = Connection::new(&f.display);
+    assert_eq!(conn.get_resource_manager(), b"Xft.dpi:\t96\n");
 }
 
 #[test]
@@ -3399,6 +3654,16 @@ mod x_cursors {
 
 #[test]
 fn client_init_move() {
+    check_client_init_move(1);
+}
+
+#[test]
+fn client_init_move_unspecified_button() {
+    // Chromium and Electron use button 0 for an unspecified button in EWMH.
+    check_client_init_move(0);
+}
+
+fn check_client_init_move(button: u32) {
     let mut f = Fixture::new();
     let mut connection = Connection::new(&f.display);
 
@@ -3419,7 +3684,7 @@ fn client_init_move() {
     connection.send_client_message(&x::ClientMessageEvent::new(
         win_toplevel,
         connection.atoms.moveresize,
-        x::ClientMessageData::Data32([0, 0, MoveResizeDirection::Move.into(), 1, 0]),
+        x::ClientMessageData::Data32([0, 0, MoveResizeDirection::Move.into(), button, 0]),
     ));
 
     f.wait_and_dispatch();
@@ -3481,36 +3746,695 @@ fn focus_data_unmapped_window() {
     assert!(conn.is_alive());
 }
 
-/// EWMH lets clients leave the button field unspecified (0), which is what every
-/// Chromium/Electron app does when dragging its titlebar.
 #[test]
-fn client_init_move_unspecified_button() {
+fn oversized_clipboard_transfer() {
+    check_rejected_wayland_clipboard(vec![b'a'; 17 * 1024 * 1024], false);
+}
+
+#[test]
+fn stalled_wayland_clipboard_transfer_times_out() {
+    check_rejected_wayland_clipboard(b"unread payload".to_vec(), true);
+}
+
+fn check_rejected_wayland_clipboard(data: Vec<u8>, stall: bool) {
     let mut f = Fixture::new();
     let mut connection = Connection::new(&f.display);
 
-    let win_toplevel = connection.new_window(connection.root, 0, 0, 20, 20, false);
-    let surface = f.map_as_toplevel(&mut connection, win_toplevel);
-    connection.get_button_press_events(win_toplevel);
-    f.testwl.move_pointer_to(surface, 10., 10.);
-    let ptr = f.testwl.pointer();
-    ptr.motion(10, 10.0, 10.0);
-    ptr.frame();
-    ptr.button(10, 20, BTN_LEFT, wl_pointer::ButtonState::Pressed);
-    ptr.frame();
-    f.testwl.dispatch();
-    let press = connection.await_button_press();
-    assert_eq!(press.event(), win_toplevel);
-    assert_eq!(press.detail(), 1);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    connection.get_selection_owner_change_events(true, window);
+    f.map_as_toplevel(&mut connection, window);
+    let offer = vec![testwl::PasteData {
+        mime_type: "text/plain".into(),
+        data,
+    }];
 
-    connection.send_client_message(&x::ClientMessageEvent::new(
-        win_toplevel,
-        connection.atoms.moveresize,
-        x::ClientMessageData::Data32([0, 0, MoveResizeDirection::Move.into(), 0, 0]),
-    ));
+    f.testwl.create_data_offer(offer);
+    connection.await_selection_owner_change();
+    connection.verify_clipboard_owner(connection.wm_window);
+    connection.get_selection_owner_change_events(false, window);
+
+    let dest1_atom = connection
+        .get_reply(&x::InternAtom {
+            name: b"dest_oversized",
+            only_if_exists: false,
+        })
+        .atom();
+
+    let text_atom = connection
+        .get_reply(&x::InternAtom {
+            name: b"text/plain",
+            only_if_exists: false,
+        })
+        .atom();
+
+    let delayed = stall.then(|| f.testwl.hold_next_clipboard_pipe());
+    connection
+        .send_and_check_request(&x::ConvertSelection {
+            requestor: window,
+            selection: connection.atoms.clipboard,
+            target: text_atom,
+            property: dest1_atom,
+            time: x::CURRENT_TIME,
+        })
+        .unwrap();
 
     f.wait_and_dispatch();
-    let data = f.testwl.get_surface_data(surface).unwrap();
-    assert!(data.moving);
+    let _held_pipe = delayed.map(|receiver| {
+        let pipe = receiver
+            .try_recv()
+            .expect("satellite must request the offered MIME");
+        // Progress should restart the idle timeout, even before EOF.
+        let mut pipe = std::io::PipeWriter::from(pipe);
+        assert_eq!(
+            poll(
+                &mut [connection.pollfd.clone()],
+                Some(&timespec_from_millis(700))
+            )
+            .unwrap(),
+            0
+        );
+        pipe.write_all(b"partial").unwrap();
+        let last_write = Instant::now();
+        let timeout = timespec_from_millis(4000);
+        assert!(
+            poll(&mut [connection.pollfd.clone()], Some(&timeout)).unwrap() > 0,
+            "satellite did not reject the stalled transfer"
+        );
+        assert!(
+            last_write.elapsed() >= Duration::from_millis(1800),
+            "satellite rejected the transfer before its two-second timeout"
+        );
+        pipe
+    });
+    let request = connection.await_selection_notify();
+    assert_eq!(request.requestor(), window);
+    assert_eq!(request.selection(), connection.atoms.clipboard);
+    assert_eq!(request.target(), text_atom);
+    assert_eq!(request.property(), x::ATOM_NONE);
+}
+
+#[test]
+fn reusing_a_pending_clipboard_property_refuses_the_older_request() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    connection.get_selection_owner_change_events(true, window);
+    f.map_as_toplevel(&mut connection, window);
+    let offer = vec![testwl::PasteData {
+        mime_type: "text/plain".into(),
+        data: b"superseded test payload".to_vec(),
+    }];
+
+    f.testwl.create_data_offer(offer);
+    connection.await_selection_owner_change();
+    connection.verify_clipboard_owner(connection.wm_window);
+    connection.get_selection_owner_change_events(false, window);
+
+    let dest1_atom = connection
+        .get_reply(&x::InternAtom {
+            name: b"dest_superseded",
+            only_if_exists: false,
+        })
+        .atom();
+
+    let text_atom = connection
+        .get_reply(&x::InternAtom {
+            name: b"text/plain",
+            only_if_exists: false,
+        })
+        .atom();
+
+    for _ in 0..2 {
+        connection
+            .send_and_check_request(&x::ConvertSelection {
+                requestor: window,
+                selection: connection.atoms.clipboard,
+                target: text_atom,
+                property: dest1_atom,
+                time: x::CURRENT_TIME,
+            })
+            .unwrap();
+    }
+
+    f.wait_and_dispatch();
+
+    let first = connection.await_selection_notify();
+    assert_eq!(first.requestor(), window);
+    assert_eq!(first.selection(), connection.atoms.clipboard);
+    assert_eq!(first.property(), x::ATOM_NONE);
+
+    let second = connection.await_selection_notify();
+    assert_eq!(second.requestor(), window);
+    assert_eq!(second.selection(), connection.atoms.clipboard);
+    assert_eq!(second.property(), dest1_atom);
+
+    let val: Vec<u8> = connection
+        .get_reply(&x::GetProperty {
+            delete: true,
+            window,
+            property: dest1_atom,
+            r#type: x::ATOM_ANY,
+            long_offset: 0,
+            long_length: 20,
+        })
+        .value()
+        .to_vec();
+    assert_eq!(val, b"superseded test payload");
+}
+
+#[test]
+fn obsolete_client_property_none() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    connection.get_selection_owner_change_events(true, window);
+    f.map_as_toplevel(&mut connection, window);
+    let offer = vec![testwl::PasteData {
+        mime_type: "text/plain".into(),
+        data: b"obsolete client data".to_vec(),
+    }];
+
+    f.testwl.create_data_offer(offer);
+    connection.await_selection_owner_change();
+    connection.verify_clipboard_owner(connection.wm_window);
+    connection.get_selection_owner_change_events(false, window);
+
+    let text_atom = connection
+        .get_reply(&x::InternAtom {
+            name: b"text/plain",
+            only_if_exists: false,
+        })
+        .atom();
+
+    connection
+        .send_and_check_request(&x::ConvertSelection {
+            requestor: window,
+            selection: connection.atoms.clipboard,
+            target: text_atom,
+            property: x::ATOM_NONE,
+            time: x::CURRENT_TIME,
+        })
+        .unwrap();
+
+    f.wait_and_dispatch();
+    let request = connection.await_selection_notify();
+    assert_eq!(request.requestor(), window);
+    assert_eq!(request.selection(), connection.atoms.clipboard);
+    assert_eq!(request.target(), text_atom);
+    assert_eq!(request.property(), text_atom);
+
+    let val: Vec<u8> = connection
+        .get_reply(&x::GetProperty {
+            delete: true,
+            window,
+            property: text_atom,
+            r#type: x::ATOM_ANY,
+            long_offset: 0,
+            long_length: 10,
+        })
+        .value()
+        .to_vec();
+    assert_eq!(val, b"obsolete client data");
+}
+
+#[test]
+fn clipboard_notifies_matching_requests_in_request_order() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    f.map_as_toplevel(&mut connection, window);
+    connection.get_selection_owner_change_events(true, window);
+    f.testwl.create_data_offer(vec![testwl::PasteData {
+        mime_type: "text/plain".into(),
+        data: b"second".to_vec(),
+    }]);
+    let time = connection.await_selection_owner_change().timestamp();
+    connection.get_selection_owner_change_events(false, window);
+    let intern = |name: &[u8]| {
+        connection
+            .get_reply(&x::InternAtom {
+                name,
+                only_if_exists: false,
+            })
+            .atom()
+    };
+    let target = intern(b"text/plain");
+    let first = intern(b"first_clipboard_reply");
+    let second = intern(b"second_clipboard_reply");
+    let request = |property| {
+        connection
+            .send_and_check_request(&x::ConvertSelection {
+                requestor: window,
+                selection: connection.atoms.clipboard,
+                target,
+                property,
+                time,
+            })
+            .unwrap();
+    };
+    let held = f.testwl.hold_next_clipboard_pipe();
+    request(first);
+    f.wait_and_dispatch();
+    let pipe = held.try_recv().expect("first conversion was not requested");
+    request(second);
+    f.wait_and_dispatch();
+    let mut pollfd = [connection.pollfd.clone()];
+    assert_eq!(
+        poll(&mut pollfd, Some(&timespec_from_millis(150))).unwrap(),
+        0
+    );
+    std::io::PipeWriter::from(pipe).write_all(b"first").unwrap();
+
+    assert_eq!(connection.await_selection_notify().property(), first);
+    assert_eq!(connection.await_selection_notify().property(), second);
+    for (property, expected) in [(first, b"first".as_slice()), (second, b"second".as_slice())] {
+        let data = connection.get_reply(&x::GetProperty {
+            delete: true,
+            window,
+            property,
+            r#type: target,
+            long_offset: 0,
+            long_length: 16,
+        });
+        assert_eq!(data.value::<u8>(), expected);
+    }
+}
+
+fn x11_clipboard() -> (Fixture, Connection, x::Window, testwl::SurfaceId) {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface = f.map_as_toplevel(&mut connection, window);
+    connection.set_selection_owner(window, connection.atoms.clipboard);
+    let targets = connection.await_selection_request();
+    connection.set_property(
+        targets.requestor(),
+        x::ATOM_ATOM,
+        targets.property(),
+        &[connection.atoms.mime1],
+    );
+    connection.send_selection_notify(&targets);
+    f.wait_and_dispatch();
+    (f, connection, window, surface)
+}
+
+#[test]
+fn slow_wayland_clipboard_reader_does_not_block_window_configure() {
+    use std::io::Read;
+
+    let (mut f, mut connection, window, surface) = x11_clipboard();
+    let reader = f.testwl.request_clipboard_pipe("text/plain");
+    let capacity = rustix::pipe::fcntl_setpipe_size(&reader, 4096).unwrap();
+    let request = connection.await_selection_request();
+    assert_eq!(request.target(), connection.atoms.mime1);
+    let payload = vec![b'w'; capacity + 1];
+    connection.set_property(
+        request.requestor(),
+        connection.atoms.mime1,
+        request.property(),
+        &payload,
+    );
+    connection.send_selection_notify(&request);
+    // Leave the pipe full while the compositor configures an unrelated window.
+    connection
+        .send_and_check_request(&x::ChangeWindowAttributes {
+            window,
+            value_list: &[x::Cw::EventMask(x::EventMask::STRUCTURE_NOTIFY)],
+        })
+        .unwrap();
+    f.testwl
+        .configure_toplevel(surface, 140, 95, vec![xdg_toplevel::State::Activated]);
+    f.testwl.dispatch();
+    let xcb::Event::X(x::Event::ConfigureNotify(event)) = connection.await_event() else {
+        panic!("expected X11 window configure while the clipboard reader is paused");
+    };
+    assert_eq!(
+        (event.window(), event.width(), event.height()),
+        (window, 140, 95)
+    );
+    let mut received = Vec::new();
+    std::fs::File::from(reader)
+        .read_to_end(&mut received)
+        .unwrap();
+    assert_eq!(received, payload);
+}
+
+#[test]
+fn late_x11_clipboard_refusal_after_timeout() {
+    check_late_x11_clipboard_reply(false);
+}
+
+#[test]
+fn late_x11_clipboard_data_after_timeout() {
+    check_late_x11_clipboard_reply(true);
+}
+
+fn check_late_x11_clipboard_reply(data: bool) {
+    use std::io::Read;
+
+    let (mut f, mut connection, _, _) = x11_clipboard();
+    let first = f.testwl.request_clipboard_pipe("text/plain");
+    let old = connection.await_selection_request();
+    let second = f.testwl.request_clipboard_pipe("text/plain");
+
+    let mut fds = [PollFd::new(&first, PollFlags::IN)];
+    assert_eq!(
+        poll(&mut fds, Some(&timespec_from_millis(4000))).unwrap(),
+        1
+    );
+    assert!(fds[0].revents().contains(PollFlags::HUP));
+    let current = connection.await_selection_request();
+    assert_eq!(current.target(), old.target());
+    assert_eq!(current.selection(), old.selection());
+
+    // Both conversions use the same target and selection timestamp.
+    let stale = if data {
+        connection.send_and_check_request(&x::ChangeProperty {
+            mode: x::PropMode::Replace,
+            window: old.requestor(),
+            property: old.property(),
+            r#type: old.target(),
+            data: b"old",
+        })
+    } else {
+        connection.send_and_check_request(&x::SendEvent {
+            propagate: false,
+            destination: x::SendEventDest::Window(old.requestor()),
+            event_mask: x::EventMask::empty(),
+            event: &x::SelectionNotifyEvent::new(
+                old.time(),
+                old.requestor(),
+                old.selection(),
+                old.target(),
+                x::ATOM_NONE,
+            ),
+        })
+    };
+    if data && stale.is_ok() {
+        connection.send_selection_notify(&old);
+    }
+    f.wait_and_dispatch();
+    connection.set_property(
+        current.requestor(),
+        current.target(),
+        current.property(),
+        b"new",
+    );
+    connection.send_selection_notify(&current);
+    let mut received = Vec::new();
+    std::fs::File::from(second)
+        .read_to_end(&mut received)
+        .unwrap();
+    assert_eq!(received, b"new");
+    assert!(matches!(
+        stale,
+        Err(xcb::ProtocolError::X(x::Error::Window(_), _))
+    ));
+}
+
+fn replace_x11_clipboard(f: &mut Fixture) -> Connection {
+    let mut replacement = Connection::new(&f.display);
+    let window = replacement.new_window(replacement.root, 0, 0, 20, 20, false);
+    replacement.set_selection_owner(window, replacement.atoms.clipboard);
+    let targets = replacement.await_selection_request();
+    assert_eq!(targets.target(), replacement.atoms.targets);
+    replacement.set_property(
+        targets.requestor(),
+        x::ATOM_ATOM,
+        targets.property(),
+        &[replacement.atoms.mime2],
+    );
+    replacement.send_selection_notify(&targets);
+    f.wait_and_dispatch();
+    assert_eq!(f.testwl.data_source_mimes(), ["blah/blah"]);
+    replacement
+}
+
+#[test]
+fn buffered_x11_clipboard_survives_owner_change() {
+    check_buffered_x11_clipboard(false);
+}
+
+#[test]
+fn buffered_x11_clipboard_survives_wayland_offer() {
+    check_buffered_x11_clipboard(true);
+}
+
+fn check_buffered_x11_clipboard(wayland: bool) {
+    use std::io::Read;
+
+    let (mut f, mut connection, _, _) = x11_clipboard();
+    let reader = f.testwl.request_clipboard_pipe("text/plain");
+    let capacity = rustix::pipe::fcntl_setpipe_size(&reader, 4096).unwrap();
+    let request = connection.await_selection_request();
+    let payload = vec![b'x'; capacity + 1];
+    connection.set_property(
+        request.requestor(),
+        request.target(),
+        request.property(),
+        &payload,
+    );
+    connection.send_selection_notify(&request);
+    let mut fds = [PollFd::new(&reader, PollFlags::IN)];
+    assert_eq!(
+        poll(&mut fds, Some(&timespec_from_millis(1000))).unwrap(),
+        1
+    );
+    assert!(fds[0].revents().contains(PollFlags::IN));
+
+    let _replacement = if wayland {
+        f.testwl.create_data_offer(vec![testwl::PasteData {
+            mime_type: "text/plain".into(),
+            data: b"new".to_vec(),
+        }]);
+        f.wait_and_dispatch();
+        connection.verify_clipboard_owner(connection.wm_window);
+        None
+    } else {
+        Some(replace_x11_clipboard(&mut f))
+    };
+    let mut received = Vec::new();
+    std::fs::File::from(reader)
+        .read_to_end(&mut received)
+        .unwrap();
+    assert_eq!(received.len(), payload.len());
+    assert_eq!(received, payload);
+}
+
+fn start_x11_incr(
+    f: &mut Fixture,
+    connection: &mut Connection,
+) -> (OwnedFd, x::SelectionRequestEvent) {
+    let reader = f.testwl.request_clipboard_pipe("text/plain");
+    let request = connection.await_selection_request();
+    let property = request.property();
+    let requestor = request.requestor();
+    connection.get_property_change_events(requestor);
+    connection.set_property(requestor, connection.atoms.incr, property, &[6u32]);
+    connection.send_selection_notify(&request);
+    assert_eq!(
+        connection.await_property_notify().state(),
+        x::Property::NewValue
+    );
+    assert_eq!(
+        connection.await_property_notify().state(),
+        x::Property::Delete
+    );
+    (reader, request)
+}
+
+#[test]
+fn closed_reader_unblocks_next_x11_conversion_during_incr() {
+    use std::io::Read;
+
+    let (mut f, mut connection, _, _) = x11_clipboard();
+    let (reader, previous) = start_x11_incr(&mut f, &mut connection);
+    let next = f.testwl.request_clipboard_pipe("text/plain");
+    drop(reader);
+    assert_eq!(
+        poll(
+            &mut [connection.pollfd.clone()],
+            Some(&timespec_from_millis(1000))
+        )
+        .unwrap(),
+        1,
+        "closing the first pipe should release the selection queue"
+    );
+    let request = connection.await_selection_request();
+    assert_ne!(request.requestor(), previous.requestor());
+    connection.set_property(
+        request.requestor(),
+        request.target(),
+        request.property(),
+        b"next",
+    );
+    connection.send_selection_notify(&request);
+    let mut received = Vec::new();
+    std::fs::File::from(next)
+        .read_to_end(&mut received)
+        .unwrap();
+    assert_eq!(received, b"next");
+}
+
+#[test]
+fn incr_x11_clipboard_survives_owner_change() {
+    use std::io::Read;
+
+    let (mut f, mut connection, window, _) = x11_clipboard();
+    let (reader, request) = start_x11_incr(&mut f, &mut connection);
+    let property = request.property();
+    let requestor = request.requestor();
+
+    let _replacement = replace_x11_clipboard(&mut f);
+    let xcb::Event::X(x::Event::SelectionClear(event)) = connection.await_event() else {
+        panic!("expected SelectionClear");
+    };
+    assert_eq!(event.owner(), window);
+    for data in [b"old".as_slice(), b"est", b""] {
+        connection.set_property(requestor, request.target(), property, data);
+        assert_eq!(
+            connection.await_property_notify().state(),
+            x::Property::NewValue
+        );
+        let ack = connection.await_property_notify();
+        assert_eq!(ack.atom(), property);
+        assert_eq!(ack.state(), x::Property::Delete);
+    }
+    let mut received = Vec::new();
+    std::fs::File::from(reader)
+        .read_to_end(&mut received)
+        .unwrap();
+    assert_eq!(received, b"oldest");
+}
+
+#[test]
+fn x11_owner_change_queued_behind_a_refusal() {
+    let (mut f, mut connection, _, _) = x11_clipboard();
+    let first = f.testwl.request_clipboard_pipe("text/plain");
+    let request = connection.await_selection_request();
+    let second = f.testwl.request_clipboard_pipe("text/plain");
+    f.wait_and_dispatch();
+    let mut replacement = Connection::new(&f.display);
+    let new_owner = replacement.new_window(replacement.root, 0, 0, 20, 20, false);
+
+    // Let the server queue both events before the WM can submit another conversion.
+    replacement.send_request(&x::GrabServer {});
+    replacement.send_request(&x::SendEvent {
+        propagate: false,
+        destination: x::SendEventDest::Window(request.requestor()),
+        event_mask: x::EventMask::empty(),
+        event: &x::SelectionNotifyEvent::new(
+            request.time(),
+            request.requestor(),
+            request.selection(),
+            request.target(),
+            x::ATOM_NONE,
+        ),
+    });
+    replacement.send_request(&x::SetSelectionOwner {
+        owner: new_owner,
+        selection: request.selection(),
+        time: x::CURRENT_TIME,
+    });
+    replacement.send_request(&x::UngrabServer {});
+    replacement.flush().unwrap();
+    assert_eq!(
+        replacement.await_selection_request().target(),
+        connection.atoms.targets
+    );
+    for reader in [&first, &second] {
+        let mut fds = [PollFd::new(reader, PollFlags::IN)];
+        assert_eq!(poll(&mut fds, Some(&timespec_from_millis(500))).unwrap(), 1);
+        assert!(fds[0].revents().contains(PollFlags::HUP));
+    }
+}
+
+#[test]
+fn queued_x11_clipboard_requests_do_not_follow_the_owner() {
+    use std::io::Read;
+
+    let (mut f, mut connection, _, _) = x11_clipboard();
+    let active = f.testwl.request_clipboard_pipe("text/plain");
+    let request = connection.await_selection_request();
+    let queued = f.testwl.request_clipboard_pipe("text/plain");
+    f.wait_and_dispatch();
+    let mut replacement = replace_x11_clipboard(&mut f);
+    let mut fds = [PollFd::new(&queued, PollFlags::IN)];
+    assert_eq!(poll(&mut fds, Some(&timespec_from_millis(500))).unwrap(), 1);
+    assert!(fds[0].revents().contains(PollFlags::HUP));
+
+    let current = f.testwl.request_clipboard_pipe("blah/blah");
+    connection.set_property(
+        request.requestor(),
+        request.target(),
+        request.property(),
+        b"old",
+    );
+    connection.send_selection_notify(&request);
+    let mut received = Vec::new();
+    std::fs::File::from(active)
+        .read_to_end(&mut received)
+        .unwrap();
+    assert_eq!(received, b"old");
+
+    let request = replacement.await_selection_request();
+    assert_eq!(request.target(), replacement.atoms.mime2);
+    replacement.set_property(
+        request.requestor(),
+        request.target(),
+        request.property(),
+        b"new",
+    );
+    replacement.send_selection_notify(&request);
+    received.clear();
+    std::fs::File::from(current)
+        .read_to_end(&mut received)
+        .unwrap();
+    assert_eq!(received, b"new");
+}
+
+#[test]
+fn x11_clipboard_offers_more_than_twenty_targets() {
+    let (mut f, mut connection, window, _) = x11_clipboard();
+    connection.set_selection_owner(window, connection.atoms.clipboard);
+    let request = connection.await_selection_request();
+    let targets: Vec<_> = (0..24)
+        .map(|i| {
+            connection
+                .get_reply(&x::InternAtom {
+                    name: format!("application/x-format-{i}").as_bytes(),
+                    only_if_exists: false,
+                })
+                .atom()
+        })
+        .collect();
+    connection.set_property(
+        request.requestor(),
+        x::ATOM_ATOM,
+        request.property(),
+        &targets,
+    );
+    connection.send_selection_notify(&request);
+    f.wait_and_dispatch();
+    assert_eq!(f.testwl.data_source_mimes().len(), targets.len());
+}
+
+#[test]
+fn malformed_x11_targets_do_not_break_later_offers() {
+    let (mut f, mut connection, window, _) = x11_clipboard();
+    connection.set_selection_owner(window, connection.atoms.clipboard);
+    let request = connection.await_selection_request();
+    connection.set_property(
+        request.requestor(),
+        x::ATOM_ATOM,
+        request.property(),
+        b"bad",
+    );
+    connection.send_selection_notify(&request);
+    f.wait_and_dispatch();
+    replace_x11_clipboard(&mut f);
 }
 
 #[test]
@@ -3592,4 +4516,44 @@ fn client_minimize() {
 
     f.wait_and_dispatch();
     assert!(f.testwl.get_surface_data(surface).unwrap().minimized);
+}
+
+#[test]
+fn popup_parent_frame_survives_mixed_output_enter() {
+    let mut f = Fixture::new_preset(|wl| wl.enable_fractional_scale());
+    f.testwl.enable_xdg_output_manager();
+    f.create_output(2160, 0);
+    let left = f.create_output(0, 720);
+    let right = f.create_output(3440, 720);
+    f.set_fractional_output_scale(&right, 1.5);
+    let mut conn = Connection::new(&f.display);
+    let root = conn.new_window(conn.root, 0, 0, 2961, 1852, false);
+    let root_id = f.map_as_toplevel(&mut conn, root);
+    f.testwl.move_surface_to_output(root_id, &left);
+    f.testwl
+        .get_surface_data(root_id)
+        .unwrap()
+        .fractional
+        .as_ref()
+        .unwrap()
+        .preferred_scale(180);
+    f.wait_and_dispatch();
+    let first = conn.new_window(conn.root, 241, 748, 800, 1412, true);
+    let first_id = f.map_as_popup(&mut conn, first);
+    f.testwl.move_surface_to_output(first_id, &right);
+    f.wait_and_dispatch();
+    let a = conn.get_reply(&x::GetGeometry {
+        drawable: x::Drawable::Window(first),
+    });
+    assert_eq!((a.x(), a.y(), a.width(), a.height()), (241, 748, 800, 1412));
+    let next_x = (a.x() as i32 + a.width() as i32).min(3440 - 800) as i16;
+    let second = conn.new_window(conn.root, next_x, 798, 800, 1317, true);
+    let second_id = f.map_as_popup(&mut conn, second);
+    f.testwl.move_surface_to_output(second_id, &right);
+    f.wait_and_dispatch();
+    let b = conn.get_reply(&x::GetGeometry {
+        drawable: x::Drawable::Window(second),
+    });
+    assert!((b.x() as i32 - a.x() as i32 - a.width() as i32).abs() <= 2);
+    assert_eq!(conn.get_xsettings().data["Xft/DPI"].value, 96 * 1024);
 }
