@@ -1,4 +1,5 @@
 mod clientside;
+pub(crate) mod cursor_shape;
 mod decoration;
 mod dispatch;
 mod event;
@@ -35,6 +36,9 @@ use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1
 use wayland_protocols::xdg::shell::client::xdg_positioner::ConstraintAdjustment;
 use wayland_protocols::{
     wp::{
+        cursor_shape::v1::client::{
+            wp_cursor_shape_device_v1::Shape, wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+        },
         fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
         linux_dmabuf::zv1::{client as c_dmabuf, server as s_dmabuf},
         linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1,
@@ -107,6 +111,7 @@ struct WindowAttributes {
     role: WindowRole,
     override_redirect: bool,
     dims: WindowDims,
+    requested_border_width: Option<u16>,
     size_hints: Option<WmNormalHints>,
     title: Option<WmName>,
     class: Option<String>,
@@ -241,6 +246,7 @@ struct ToplevelData {
     toplevel: XdgToplevel,
     xdg: XdgSurfaceData,
     fullscreen: bool,
+    maximized: bool,
     decoration: decoration::DecorationsData,
 }
 
@@ -440,6 +446,9 @@ impl<S: X11Selection> XConnection for NoConnection<S> {
     fn set_fullscreen(&mut self, _: x::Window, _: bool) {
         debug!("could not toggle fullscreen without XWayland initialized");
     }
+    fn set_maximized(&mut self, _: x::Window, _: bool) {
+        debug!("could not toggle maximized without XWayland initialized");
+    }
     fn set_window_dims(&mut self, _: x::Window, _: crate::server::PendingSurfaceState) -> bool {
         debug!("could not set window dimensions without XWayland initialized");
         false
@@ -492,6 +501,10 @@ pub struct InnerServerState<S: X11Selection> {
     updated_outputs: Vec<Entity>,
     new_scale: Option<f64>,
     current_scale: f64,
+    cursor_shape_manager: Option<WpCursorShapeManagerV1>,
+    /// Cursor-shape equivalent of the X cursor currently displayed, from its
+    /// XFixes name. `None` when it has no name or no equivalent.
+    x_cursor_shape: Option<Shape>,
 }
 
 impl<S: X11Selection> ServerState<NoConnection<S>> {
@@ -554,6 +567,13 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             .bind::<ZxdgDecorationManagerV1, _, _>(&qh, 1..=1, ())
             .ok();
 
+        let cursor_shape_manager = global_list
+            .bind::<WpCursorShapeManagerV1, _, _>(&qh, 1..=1, ())
+            .inspect_err(|e| {
+                warn!("Couldn't bind cursor shape manager: {e}. X cursors will be sent as images.")
+            })
+            .ok();
+
         let selection_states = selection::SelectionStates::new(&global_list, &qh);
 
         dh.create_global::<InnerServerState<S>, XwaylandShellV1, _>(1, ());
@@ -601,6 +621,8 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             updated_outputs: Vec::new(),
             new_scale: None,
             current_scale: 1.0,
+            cursor_shape_manager,
+            x_cursor_shape: None,
             decoration_manager,
             world,
         };
@@ -638,6 +660,7 @@ impl<C: XConnection> ServerState<C> {
             .queue
             .dispatch_pending(&mut state.world)
             .expect("Failed dispatching client side Wayland events");
+        state.finish_replaced_cursor_frames();
         self.handle_clientside_events();
     }
 
@@ -693,7 +716,11 @@ impl<C: XConnection> ServerState<C> {
                 let Ok(output_scale) = self.world.get::<&OutputScaleFactor>(*output) else {
                     continue;
                 };
-                if matches!(*output_scale, OutputScaleFactor::Output(..)) {
+                // Integer fallback controls global DPI, not a surface's
+                // fractional preference (or its initial scale before one arrives).
+                if self.fractional_scale.is_none()
+                    && matches!(*output_scale, OutputScaleFactor::Output(..))
+                {
                     let mut surface_query = self
                         .world
                         .query::<(&OnOutput, &mut SurfaceScaleFactor)>()
@@ -740,6 +767,7 @@ impl<C: XConnection> ServerState<C> {
                 debug!("Using new scale {scale}");
                 self.new_scale = Some(scale);
                 self.current_scale = scale;
+                self.rescale_cursors();
             }
         }
 
@@ -1085,6 +1113,22 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         !win.mapped || win.attrs.role.is_popup()
     }
 
+    /// Records and returns the border width the client last asked for. Satellite
+    /// doesn't apply it, but has to report it back (ICCCM §4.1.5).
+    pub fn requested_border_width(&mut self, event: &x::ConfigureRequestEvent) -> Option<u16> {
+        let mut win = self
+            .windows
+            .get(&event.window())
+            .and_then(|&id| self.world.get::<&mut WindowData>(id).ok())?;
+        if event
+            .value_mask()
+            .contains(x::ConfigWindowMask::BORDER_WIDTH)
+        {
+            win.attrs.requested_border_width = Some(event.border_width());
+        }
+        win.attrs.requested_border_width
+    }
+
     pub fn reconfigure_window(&mut self, event: x::ConfigureNotifyEvent) {
         let Some((mut win, data)) = self
             .windows
@@ -1199,29 +1243,35 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         self.last_focused_toplevel.unwrap_or(x::WINDOW_NONE)
     }
 
-    pub fn set_fullscreen(&mut self, window: x::Window, state: super::xstate::SetState) {
+    /// Run `f` on the mapped toplevel backing `window`, logging why we couldn't otherwise.
+    /// `action` is spliced into that log, e.g. "set fullscreen on".
+    fn with_toplevel(&self, window: x::Window, action: &str, f: impl FnOnce(&ToplevelData)) {
         let Some(data) = self
             .windows
             .get(&window)
             .copied()
             .and_then(|id| self.world.entity(id).ok())
         else {
-            warn!("Tried to set unknown window {window:?} fullscreen");
+            warn!("Tried to {action} unknown window {window:?}");
             return;
         };
 
         let Some(role) = data.get::<&SurfaceRole>() else {
-            warn!("Tried to set window without role fullscreen: {window:?}");
+            warn!("Tried to {action} window without role: {window:?}");
             return;
         };
 
         let SurfaceRole::Toplevel(Some(toplevel)) = &*role else {
-            warn!("Tried to set an unmapped toplevel or non toplevel fullscreen: {window:?}");
+            warn!("Tried to {action} an unmapped toplevel or non toplevel: {window:?}");
             return;
         };
 
+        f(toplevel);
+    }
+
+    pub fn set_fullscreen(&mut self, window: x::Window, state: super::xstate::SetState) {
         use crate::xstate::SetState;
-        match state {
+        self.with_toplevel(window, "set fullscreen on", |toplevel| match state {
             SetState::Add => toplevel.toplevel.set_fullscreen(None),
             SetState::Remove => toplevel.toplevel.unset_fullscreen(),
             SetState::Toggle => {
@@ -1231,7 +1281,28 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                     toplevel.toplevel.set_fullscreen(None)
                 }
             }
-        }
+        });
+    }
+
+    pub fn set_maximized(&mut self, window: x::Window, state: super::xstate::SetState) {
+        use crate::xstate::SetState;
+        self.with_toplevel(window, "set maximized on", |toplevel| match state {
+            SetState::Add => toplevel.toplevel.set_maximized(),
+            SetState::Remove => toplevel.toplevel.unset_maximized(),
+            SetState::Toggle => {
+                if toplevel.maximized {
+                    toplevel.toplevel.unset_maximized()
+                } else {
+                    toplevel.toplevel.set_maximized()
+                }
+            }
+        });
+    }
+
+    pub fn minimize_window(&mut self, window: x::Window) {
+        self.with_toplevel(window, "minimize", |toplevel| {
+            toplevel.toplevel.set_minimized()
+        });
     }
 
     pub fn set_transient_for(&mut self, window: x::Window, parent: x::Window) {
@@ -1586,6 +1657,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             },
             toplevel,
             fullscreen: false,
+            maximized: false,
             decoration: DecorationsData {
                 wl: wl_decoration,
                 satellite: sat_decoration,

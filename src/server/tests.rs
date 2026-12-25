@@ -119,22 +119,26 @@ struct Compositor {
 }
 
 impl Compositor {
-    fn create_surface(&self) -> (TestObject<WlBuffer>, TestObject<WlSurface>) {
+    fn create_buffer(&self, width: i32, height: i32, format: Format) -> TestObject<WlBuffer> {
         let fd = unsafe { BorrowedFd::borrow_raw(0) };
         let pool = TestObject::<WlShmPool>::from_request(
             &self.shm.obj,
             Req::<WlShm>::CreatePool { fd, size: 1024 },
         );
-        let buffer = TestObject::<WlBuffer>::from_request(
+        TestObject::<WlBuffer>::from_request(
             &pool.obj,
             Req::<WlShmPool>::CreateBuffer {
                 offset: 0,
-                width: 10,
-                height: 10,
+                width,
+                height,
                 stride: 1,
-                format: WEnum::Value(Format::Xrgb8888A8),
+                format: WEnum::Value(format),
             },
-        );
+        )
+    }
+
+    fn create_surface(&self) -> (TestObject<WlBuffer>, TestObject<WlSurface>) {
+        let buffer = self.create_buffer(10, 10, Format::Xrgb8888A8);
         let surface = TestObject::<WlSurface>::from_request(
             &self.compositor.obj,
             Req::<WlCompositor>::CreateSurface {},
@@ -149,12 +153,59 @@ impl Compositor {
 
         (buffer, surface)
     }
+
+    /// A new surface set as the cursor of `pointer`; see [`Self::set_cursor_on`].
+    fn set_cursor(
+        &self,
+        pointer: &TestObject<WlPointer>,
+        width: i32,
+        height: i32,
+        hotspot: (i32, i32),
+    ) -> TestObject<WlSurface> {
+        let surface = TestObject::<WlSurface>::from_request(
+            &self.compositor.obj,
+            Req::<WlCompositor>::CreateSurface {},
+        );
+        self.set_cursor_on(pointer, &surface, width, height, hotspot);
+        surface
+    }
+
+    /// Set `surface` as the cursor of `pointer` with the given hotspot (in X
+    /// pixels), then attach a `width`x`height` shm buffer and commit, in the
+    /// order Xwayland sends these requests.
+    fn set_cursor_on(
+        &self,
+        pointer: &TestObject<WlPointer>,
+        surface: &TestObject<WlSurface>,
+        width: i32,
+        height: i32,
+        hotspot: (i32, i32),
+    ) {
+        let buffer = self.create_buffer(width, height, Format::Argb8888);
+        pointer
+            .send_request(Req::<WlPointer>::SetCursor {
+                serial: 0,
+                surface: Some(surface.obj.clone()),
+                hotspot_x: hotspot.0,
+                hotspot_y: hotspot.1,
+            })
+            .unwrap();
+        surface
+            .send_request(Req::<WlSurface>::Attach {
+                buffer: Some(buffer.obj.clone()),
+                x: 0,
+                y: 0,
+            })
+            .unwrap();
+        surface.send_request(Req::<WlSurface>::Commit).unwrap();
+    }
 }
 
 #[derive(Debug, Default)]
 struct WindowData {
     mapped: bool,
     fullscreen: bool,
+    maximized: bool,
     dims: WindowDims,
 }
 #[derive(Default)]
@@ -212,6 +263,11 @@ impl super::XConnection for FakeXConnection {
     #[track_caller]
     fn set_fullscreen(&mut self, window: xcb::x::Window, fullscreen: bool) {
         self.window_mut(window).fullscreen = fullscreen;
+    }
+
+    #[track_caller]
+    fn set_maximized(&mut self, window: xcb::x::Window, maximized: bool) {
+        self.window_mut(window).maximized = maximized;
     }
 
     #[track_caller]
@@ -595,7 +651,11 @@ impl TestFixture<FakeXConnection> {
     }
 
     fn enable_xdg_output(&mut self) -> TestObject<ZxdgOutputManagerV1> {
-        self.testwl.enable_xdg_output_manager();
+        self.enable_xdg_output_version(3)
+    }
+
+    fn enable_xdg_output_version(&mut self, version: u32) -> TestObject<ZxdgOutputManagerV1> {
+        self.testwl.enable_xdg_output_manager_version(version);
         self.run();
         self.run();
 
@@ -643,6 +703,32 @@ impl TestFixture<FakeXConnection> {
 
     fn register_window(&mut self, window: Window, data: WindowData) {
         self.satellite.connection.windows.insert(window, data);
+    }
+
+    fn new_fractional_output(
+        &mut self,
+        manager: &TestObject<ZxdgOutputManagerV1>,
+        x: i32,
+        scale: f64,
+    ) -> s_proto::wl_output::WlOutput {
+        let (client, output) = self.new_output(x, 0);
+        self.create_xdg_output(manager, client.obj);
+        let physical = (1000.0 * scale) as i32;
+        output.mode(
+            s_proto::wl_output::Mode::Current,
+            physical,
+            physical,
+            144000,
+        );
+        output.scale(scale.ceil() as i32);
+        self.testwl
+            .get_xdg_output(&output)
+            .unwrap()
+            .logical_size(1000, 1000);
+        output.done();
+        self.run();
+        self.run();
+        output
     }
 
     fn new_window(&mut self, window: Window, override_redirect: bool, data: WindowData) {
@@ -719,6 +805,7 @@ impl TestFixture<FakeXConnection> {
                 height: 50,
             },
             fullscreen: false,
+            maximized: false,
         };
 
         self.new_window(window, false, data);
@@ -794,6 +881,7 @@ impl TestFixture<FakeXConnection> {
             mapped: true,
             dims,
             fullscreen: false,
+            maximized: false,
         };
         self.new_window(window, true, data);
         self.map_window(comp, window, &surface.obj, &buffer);
@@ -892,6 +980,7 @@ impl TestFixture<FakeXConnection> {
                 height: 50,
             },
             fullscreen: false,
+            maximized: false,
         };
         self.new_window(win_popup, override_redirect, data);
         if !override_redirect {
@@ -1337,6 +1426,50 @@ fn fullscreen() {
 }
 
 #[test]
+fn maximized() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+
+    let mut check = |state, expected| {
+        f.satellite.set_maximized(win, state);
+        f.run();
+        f.run();
+
+        let data = f.testwl.get_surface_data(id).unwrap();
+        assert_eq!(
+            data.toplevel()
+                .states
+                .contains(&xdg_toplevel::State::Maximized),
+            expected
+        );
+        // The state has to make it back to the X11 window, or the client will keep
+        // drawing itself (and its titlebar buttons) as if it were unmaximized.
+        assert_eq!(f.satellite.connection.window(win).maximized, expected);
+    };
+
+    check(SetState::Add, true);
+    check(SetState::Remove, false);
+    check(SetState::Toggle, true);
+    check(SetState::Toggle, false);
+}
+
+#[test]
+fn minimized() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let win = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, win);
+
+    assert!(!f.testwl.get_surface_data(id).unwrap().minimized);
+
+    f.satellite.minimize_window(win);
+    f.run();
+    f.run();
+
+    assert!(f.testwl.get_surface_data(id).unwrap().minimized);
+}
+
+#[test]
 fn window_title_and_class() {
     let (mut f, comp) = TestFixture::new_with_compositor();
     let win = Window::new(1);
@@ -1393,6 +1526,7 @@ fn window_group_properties() {
             ..Default::default()
         },
         fullscreen: false,
+        maximized: false,
     };
 
     let (_, surface) = comp.create_surface();
@@ -1439,6 +1573,7 @@ fn splash_window_fixed_size() {
         mapped: false,
         dims,
         fullscreen: false,
+        maximized: false,
     };
     f.new_window(splash, false, data);
     f.satellite
@@ -2206,6 +2341,7 @@ fn reconfigure_popup_after_map() {
         mapped: true,
         dims: old_dims,
         fullscreen: false,
+        maximized: false,
     };
     f.new_window(popup, true, popup_data);
     f.satellite.map_window(popup);
@@ -2434,6 +2570,7 @@ fn fullscreen_heuristic() {
                 height: 1000,
             },
             fullscreen: false,
+            maximized: false,
         };
         f.new_window(window, override_redirect, data);
         f.map_window(&comp, window, &surface.obj, &buffer);
@@ -2691,6 +2828,7 @@ fn toplevel_size_limits_scaled() {
             ..Default::default()
         },
         fullscreen: false,
+        maximized: false,
     };
     f.new_window(window, false, data);
     f.satellite.set_size_hints(
@@ -2832,6 +2970,7 @@ fn transient_for_toplevel() {
                 ..Default::default()
             },
             fullscreen: false,
+            maximized: false,
         },
     );
 
@@ -3008,6 +3147,7 @@ fn quick_destroy_window_with_serial() {
             height: 50,
         },
         fullscreen: false,
+        maximized: false,
     };
     f.new_window(window, false, data);
     f.satellite.map_window(window);
@@ -3095,8 +3235,9 @@ fn disconnected_output_rescaling() {
         testwl.enable_fractional_scale();
     });
     let comp = f.compositor();
-    let (_, output_main) = f.new_output(0, 0);
-    let (_, output_ext) = f.new_output(1000, 0);
+    let manager = f.enable_xdg_output();
+    let output_main = f.new_fractional_output(&manager, 0, 2.0);
+    let output_ext = f.new_fractional_output(&manager, 1000, 1.5);
 
     let window = Window::new(1);
     let (_, id) = f.create_toplevel(&comp, window);
@@ -3130,8 +3271,9 @@ fn disconnected_output_rescaling() {
     fractional.preferred_scale(120); // 1.0 scale
     f.run();
     f.run();
-    // An fractional scale change done while the surface is on a removed output is ignored
-    assert_eq!(f.satellite.inner.new_scale, Some(1.5));
+    // Removing the output changes global DPI immediately, without relying on
+    // a surface entering the remaining monitor or announcing its scale.
+    assert_eq!(f.satellite.inner.new_scale, Some(2.0));
 
     f.testwl.move_surface_to_output(id, &output_main);
     let surface_data = f.testwl.get_surface_data(id).expect("No surface data");
@@ -3163,6 +3305,343 @@ fn check_window_and_viewport_size(
         (width as i32, height as i32),
         "viewport size"
     );
+}
+
+#[test]
+fn overlapping_surface_scale_does_not_change_global_output_dpi() {
+    let mut f = TestFixture::new_pre_connect(|testwl| {
+        testwl.enable_fractional_scale();
+    });
+    let comp = f.compositor();
+    let xdg = f.enable_xdg_output();
+    let (low_client, low) = f.new_output(0, 0);
+    let (high_client, high) = f.new_output(1000, 0);
+    f.create_xdg_output(&xdg, low_client.obj);
+    f.create_xdg_output(&xdg, high_client.obj);
+    for (output, physical, logical) in [(&low, 1000, 1000), (&high, 1500, 1000)] {
+        output.mode(
+            s_proto::wl_output::Mode::Current,
+            physical,
+            physical,
+            144000,
+        );
+        output.scale(if physical == logical { 1 } else { 2 });
+        f.testwl
+            .get_xdg_output(output)
+            .unwrap()
+            .logical_size(logical, logical);
+        output.done();
+    }
+    f.run();
+    let (_, low_id) = f.create_toplevel(&comp, Window::new(1));
+    let (_, high_id) = f.create_toplevel(&comp, Window::new(2));
+    for (id, output, scale) in [(low_id, &low, 120), (high_id, &high, 180)] {
+        f.testwl
+            .get_surface_data(id)
+            .unwrap()
+            .fractional
+            .as_ref()
+            .unwrap()
+            .preferred_scale(scale);
+        f.testwl.move_surface_to_output(id, output);
+        f.run();
+    }
+    assert_eq!(f.satellite.current_scale, 1.0);
+
+    // A straddling surface enters the low-DPI output while its preferred
+    // raster scale still belongs to the high-DPI output. Enter is not primary.
+    let high_surface = f.testwl.get_surface_data(high_id).unwrap().surface.clone();
+    high_surface.enter(&low);
+    f.run();
+    f.run();
+    assert_eq!(
+        f.satellite.current_scale, 1.0,
+        "enter must not overwrite output DPI"
+    );
+    for scale in [120, 180, 120, 180] {
+        f.testwl
+            .get_surface_data(high_id)
+            .unwrap()
+            .fractional
+            .as_ref()
+            .unwrap()
+            .preferred_scale(scale);
+        f.run();
+        f.run();
+        assert_eq!(
+            f.satellite.current_scale, 1.0,
+            "surface preference must not change global DPI"
+        );
+    }
+}
+
+#[test]
+fn fractional_output_dpi_waits_for_done_and_handles_rotation_and_rounding() {
+    let mut f = TestFixture::new_pre_connect(|testwl| testwl.enable_fractional_scale());
+    let _comp = f.compositor();
+    let manager = f.enable_xdg_output();
+    let output = f.new_fractional_output(&manager, 0, 1.5);
+    let xdg = f.testwl.get_xdg_output(&output).unwrap();
+    // xdg-output v3's deprecated done must not commit half of an output batch.
+    xdg.logical_size(2560, 1440);
+    xdg.done();
+    f.run();
+    f.run();
+    assert_eq!(f.satellite.current_scale, 1.5);
+    output.mode(s_proto::wl_output::Mode::Current, 3840, 2160, 144000);
+    output.done();
+    f.run();
+    f.run();
+    assert_eq!(f.satellite.current_scale, 1.5);
+
+    use s_proto::wl_output::{Mode, Subpixel, Transform};
+    for (transform, logical, expected) in [
+        (Transform::_90, (1440, 2560), 1.5),
+        (Transform::_270, (1440, 2560), 1.5),
+        (Transform::Flipped90, (1440, 2560), 1.5),
+        (Transform::Normal, (3072, 1728), 1.25),
+        (Transform::Normal, (2304, 1296), 200.0 / 120.0),
+        (Transform::Normal, (2194, 1234), 1.75),
+    ] {
+        output.geometry(
+            0,
+            0,
+            0,
+            0,
+            Subpixel::Unknown,
+            "test".into(),
+            "test".into(),
+            transform,
+        );
+        xdg.logical_size(logical.0, logical.1);
+        output.done();
+        f.run();
+        f.run();
+        assert_eq!(f.satellite.current_scale, expected);
+    }
+    // Changing the physical mode alone also changes the derived output scale.
+    xdg.logical_size(1920, 1080);
+    output.mode(Mode::Current, 3840, 2160, 60000);
+    output.done();
+    f.run();
+    f.run();
+    assert_eq!(f.satellite.current_scale, 2.0);
+    output.mode(Mode::Current, 1920, 1080, 60000);
+    output.done();
+    f.run();
+    f.run();
+    assert_eq!(f.satellite.current_scale, 1.0);
+}
+
+#[test]
+fn output_dpi_keeps_integer_fallback_without_fractional_scale() {
+    let mut f = TestFixture::new_pre_connect(|_| {});
+    let _comp = f.compositor();
+    let manager = f.enable_xdg_output();
+    f.new_fractional_output(&manager, 0, 1.5);
+    assert_eq!(f.satellite.current_scale, 2.0);
+}
+
+#[test]
+fn legacy_output_batches_keep_integer_dpi_and_follow_scale_changes() {
+    for version in [1, 2] {
+        let mut f = TestFixture::new_pre_connect(|testwl| testwl.enable_fractional_scale());
+        let _comp = f.compositor();
+        let manager = f.enable_xdg_output_version(version);
+        let (client, output) = f.new_output(0, 0);
+        f.create_xdg_output(&manager, client.obj);
+        let xdg = f.testwl.get_xdg_output(&output).unwrap();
+        output.mode(s_proto::wl_output::Mode::Current, 1500, 1500, 60000);
+        output.scale(2);
+        output.done();
+        f.run();
+        f.run();
+        xdg.logical_size(1000, 1000);
+        xdg.done();
+        f.run();
+        f.run();
+        assert_eq!(f.satellite.current_scale, 2.0);
+
+        // Legacy xdg.done cannot commit a coherent pair with wl_output.mode.
+        // Check the intermediate dispatch as well as the completed transition.
+        xdg.logical_size(2000, 2000);
+        xdg.done();
+        f.run();
+        f.run();
+        assert_eq!(f.satellite.current_scale, 2.0, "xdg-output v{version}");
+        output.mode(s_proto::wl_output::Mode::Current, 3000, 3000, 60000);
+        output.done();
+        f.run();
+        f.run();
+        assert_eq!(f.satellite.current_scale, 2.0);
+
+        // Reversed order has the same constraint, including a mode-only update.
+        output.mode(s_proto::wl_output::Mode::Current, 1500, 1500, 60000);
+        output.done();
+        f.run();
+        f.run();
+        assert_eq!(f.satellite.current_scale, 2.0);
+        xdg.logical_size(1000, 1000);
+        xdg.done();
+        f.run();
+        f.run();
+        assert_eq!(f.satellite.current_scale, 2.0);
+
+        // The fallback must keep following real scale changes in both directions.
+        for scale in [3, 1] {
+            output.scale(scale);
+            output.done();
+            f.run();
+            f.run();
+            assert_eq!(f.satellite.current_scale, f64::from(scale));
+        }
+    }
+}
+
+#[test]
+fn surface_scale_cannot_replace_integer_output_fallback_without_xdg_output() {
+    let mut f = TestFixture::new_pre_connect(|testwl| testwl.enable_fractional_scale());
+    let comp = f.compositor();
+    let (_, output) = f.new_output(0, 0);
+    output.scale(2);
+    output.done();
+    f.run();
+    f.run();
+    let (_, id) = f.create_toplevel(&comp, Window::new(1));
+    f.testwl.move_surface_to_output(id, &output);
+    f.testwl
+        .get_surface_data(id)
+        .unwrap()
+        .fractional
+        .as_ref()
+        .unwrap()
+        .preferred_scale(180);
+    f.run();
+    f.run();
+    assert_eq!(f.satellite.current_scale, 2.0);
+}
+
+#[test]
+fn integer_output_updates_preserve_fractional_surface_scale() {
+    fn assert_surface_scale(
+        f: &TestFixture<FakeXConnection>,
+        window: Window,
+        id: testwl::SurfaceId,
+        expected: (f64, i32),
+    ) {
+        let scale = f
+            .satellite
+            .world
+            .get::<&super::event::SurfaceScaleFactor>(f.satellite.windows[&window])
+            .unwrap()
+            .0;
+        let width = f
+            .testwl
+            .get_surface_data(id)
+            .unwrap()
+            .viewport
+            .as_ref()
+            .unwrap()
+            .width;
+        assert_eq!((scale, width), expected);
+    }
+
+    for version in [None, Some(1), Some(2)] {
+        for output_first in [true, false] {
+            let mut f = TestFixture::new_pre_connect(|testwl| testwl.enable_fractional_scale());
+            let comp = f.compositor();
+            let manager = version.map(|v| f.enable_xdg_output_version(v));
+            let (client, output) = f.new_output(0, 0);
+            if let Some(manager) = manager {
+                f.create_xdg_output(&manager, client.obj);
+            }
+            output.scale(2);
+            output.done();
+            f.run();
+            f.run();
+            let window = Window::new(1);
+            let (_, id) = f.create_toplevel(&comp, window);
+            f.testwl.move_surface_to_output(id, &output);
+            f.run();
+            f.run();
+
+            // Before the first preference, retain the surface's initial scale.
+            output.scale(3);
+            output.done();
+            f.run();
+            f.run();
+            assert_surface_scale(&f, window, id, (2.0, 100));
+            let fractional = f
+                .testwl
+                .get_surface_data(id)
+                .unwrap()
+                .fractional
+                .clone()
+                .unwrap();
+            fractional.preferred_scale(180);
+            output.scale(2);
+            output.done();
+            f.run();
+            f.run();
+            assert_surface_scale(&f, window, id, (1.5, 134));
+
+            // Both event orders must preserve the surface preference and viewport.
+            if !output_first {
+                fractional.preferred_scale(270);
+            }
+            output.scale(3);
+            output.done();
+            if output_first {
+                fractional.preferred_scale(270);
+            }
+            f.run();
+            f.run();
+            assert_eq!(f.satellite.current_scale, 3.0);
+            assert_surface_scale(&f, window, id, (2.25, 89));
+
+            // No new preferred_scale is required when only the output changes.
+            output.scale(4);
+            output.done();
+            f.run();
+            f.run();
+            assert_eq!(f.satellite.current_scale, 4.0);
+            assert_surface_scale(&f, window, id, (2.25, 89));
+        }
+    }
+}
+
+#[test]
+fn integer_output_updates_surface_scale_without_fractional_protocol() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let (_, output) = f.new_output(0, 0);
+    output.scale(2);
+    output.done();
+    f.run();
+    f.run();
+    let window = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, window);
+    f.testwl.move_surface_to_output(id, &output);
+    f.run();
+    f.run();
+    output.scale(3);
+    output.done();
+    f.run();
+    f.run();
+    let scale = f
+        .satellite
+        .world
+        .get::<&super::event::SurfaceScaleFactor>(f.satellite.windows[&window])
+        .unwrap()
+        .0;
+    let width = f
+        .testwl
+        .get_surface_data(id)
+        .unwrap()
+        .viewport
+        .as_ref()
+        .unwrap()
+        .width;
+    assert_eq!((f.satellite.current_scale, scale, width), (3.0, 3.0, 67));
 }
 
 #[test]
@@ -3277,6 +3756,7 @@ fn client_side_decorations_no_global() {
             height: 50,
         },
         fullscreen: false,
+        maximized: false,
     };
 
     f.new_window(window, false, data);
@@ -3409,3 +3889,438 @@ fn decorations_max_height_int_max() {
 /// See Pointer::handle_event for an explanation.
 #[test]
 fn popup_pointer_motion_workaround() {}
+
+fn cursor_viewport(f: &TestFixture<FakeXConnection>) -> (i32, i32) {
+    let id = f
+        .testwl
+        .last_created_surface_id()
+        .expect("cursor surface was not created");
+    let data = f
+        .testwl
+        .get_surface_data(id)
+        .expect("missing cursor surface");
+    let viewport = data
+        .viewport
+        .as_ref()
+        .expect("cursor surface has no viewport");
+    (viewport.width, viewport.height)
+}
+
+/// Change the scale of the first output.
+fn set_scale(f: &mut TestFixture<FakeXConnection>, scale: i32) {
+    let output = f.testwl.get_output("WL-1").unwrap();
+    output.scale(scale);
+    output.done();
+    f.run();
+    f.run();
+}
+
+fn scaled_cursor_fixture() -> (
+    TestFixture<FakeXConnection>,
+    Compositor,
+    TestObject<WlPointer>,
+) {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    f.new_output(0, 0);
+    set_scale(&mut f, 2);
+    (f, comp, pointer)
+}
+
+// X clients that follow Xft.dpi draw cursors at the same scale as their
+// windows, so a 2x cursor image on a 2x output is shown at the nominal
+// logical size and its hotspot is halved too.
+#[test]
+fn scaled_output_cursor_is_shown_at_logical_size() {
+    let (mut f, comp, pointer) = scaled_cursor_fixture();
+    let base = super::event::cursor_base_size();
+
+    comp.set_cursor(&pointer, base * 2, base * 2, (10, 21));
+    f.run();
+
+    assert_eq!(cursor_viewport(&f), (base, base));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((5, 11)));
+}
+
+// A client that ignores the DPI (e.g. the self-drawn part of the Unity editor)
+// sends a nominal-size image. Halving it would make it tiny, so it is left
+// alone, and the hotspot forwarded before the image was known is re-sent.
+#[test]
+fn scaled_output_nominal_size_cursor_is_left_alone() {
+    let (mut f, comp, pointer) = scaled_cursor_fixture();
+    let base = super::event::cursor_base_size();
+
+    comp.set_cursor(&pointer, base, base, (10, 21));
+    f.run();
+
+    assert_eq!(cursor_viewport(&f), (-1, -1));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((10, 21)));
+}
+
+// Both kinds of cursor can alternate on one surface (Xwayland reuses it), and
+// each image gets its own factor.
+#[test]
+fn scaled_output_cursor_factor_follows_each_image() {
+    let (mut f, comp, pointer) = scaled_cursor_fixture();
+    let base = super::event::cursor_base_size();
+
+    let surface = comp.set_cursor(&pointer, base, base, (10, 20));
+    f.run();
+    assert_eq!(cursor_viewport(&f), (-1, -1));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((10, 20)));
+
+    comp.set_cursor_on(&pointer, &surface, base * 2, base * 2, (10, 20));
+    f.run();
+    assert_eq!(cursor_viewport(&f), (base, base));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((5, 10)));
+
+    comp.set_cursor_on(&pointer, &surface, base, base, (10, 20));
+    f.run();
+    assert_eq!(cursor_viewport(&f), (-1, -1));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((10, 20)));
+}
+
+#[test]
+fn stationary_cursor_follows_scale_changes() {
+    let (mut f, comp, pointer) = scaled_cursor_fixture();
+    let base = super::event::cursor_base_size();
+    comp.set_cursor(&pointer, base * 2, base * 2, (10, 21));
+    f.run();
+    let id = f.testwl.last_created_surface_id().unwrap();
+    let commits = f.testwl.get_surface_data(id).unwrap().commits;
+
+    // No new set_cursor, buffer or commit from Xwayland.
+    set_scale(&mut f, 1);
+    assert_eq!(cursor_viewport(&f), (-1, -1));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((10, 21)));
+    assert_eq!(f.testwl.get_surface_data(id).unwrap().commits, commits + 1);
+
+    set_scale(&mut f, 2);
+    assert_eq!(cursor_viewport(&f), (base, base));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((5, 11)));
+    assert_eq!(f.testwl.get_surface_data(id).unwrap().commits, commits + 2);
+}
+
+// Fractional scales use the same factor X is given through Xft.dpi, rounding
+// the logical size to whole pixels.
+#[test]
+fn fractional_scale_cursor_is_shown_at_logical_size() {
+    let mut f = TestFixture::new_pre_connect(|testwl| {
+        testwl.enable_fractional_scale();
+    });
+    let comp = f.compositor();
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    let manager = f.enable_xdg_output();
+    let output = f.new_fractional_output(&manager, 0, 1.5);
+    let window = Window::new(1);
+    let (_, surface_id) = f.create_toplevel(&comp, window);
+    let fractional = f
+        .testwl
+        .get_surface_data(surface_id)
+        .unwrap()
+        .fractional
+        .as_ref()
+        .cloned()
+        .expect("No fractional scale for surface");
+    fractional.preferred_scale(180); // 1.5 scale
+    f.testwl.move_surface_to_output(surface_id, &output);
+    f.run();
+    f.run();
+
+    let base = super::event::cursor_base_size();
+    let size = (base as f64 * 1.5) as i32;
+    comp.set_cursor(&pointer, size, size, (9, 3));
+    f.run();
+
+    assert_eq!(cursor_viewport(&f), (base, base));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((6, 2)));
+}
+
+// Without scaling the cursor passes through untouched.
+#[test]
+fn unscaled_cursor_is_left_alone() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+    let pointer =
+        TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+    f.new_output(0, 0);
+    f.run();
+
+    comp.set_cursor(&pointer, 48, 48, (10, 21));
+    f.run();
+
+    assert_eq!(cursor_viewport(&f), (-1, -1));
+    assert_eq!(f.testwl.cursor_hotspot(), Some((10, 21)));
+}
+
+#[test]
+fn cursor_factor_picks_the_size_closer_to_nominal() {
+    use super::event::{BufferSize, CursorSurface};
+    let size = |px| BufferSize {
+        width: px,
+        height: px,
+    };
+    // Nominal size: left alone. DPI-scaled size: divided.
+    assert_eq!(CursorSurface::factor_for(2.0, 24, size(24)), 1.0);
+    assert_eq!(CursorSurface::factor_for(2.0, 24, size(48)), 2.0);
+    assert_eq!(CursorSurface::factor_for(1.8, 24, size(24)), 1.0);
+    // 24 × 1.8 ≈ 43, which themes round to their 40 or 48 px images.
+    assert_eq!(CursorSurface::factor_for(1.8, 24, size(40)), 1.8);
+    assert_eq!(CursorSurface::factor_for(1.8, 24, size(48)), 1.8);
+    // The boundary is the geometric midpoint, 24 × √2 ≈ 34 at 2x.
+    assert_eq!(CursorSurface::factor_for(2.0, 24, size(32)), 1.0);
+    assert_eq!(CursorSurface::factor_for(2.0, 24, size(36)), 2.0);
+    // Nothing to do at 1x or without an image.
+    assert_eq!(CursorSurface::factor_for(1.0, 24, size(48)), 1.0);
+    assert_eq!(CursorSurface::factor_for(2.0, 24, size(0)), 1.0);
+}
+
+fn tablet_tool(f: &mut TestFixture<FakeXConnection>, comp: &Compositor) -> ZwpTabletToolV2 {
+    let seat = TestObject::<ZwpTabletSeatV2>::from_request(
+        &comp.tablet_man.obj,
+        zwp_tablet_manager_v2::Request::GetTabletSeat {
+            seat: comp.seat.obj.clone(),
+        },
+    );
+    for _ in 0..4 {
+        f.run();
+    }
+    let mut events = seat.data.events.lock().unwrap();
+    events
+        .drain(..)
+        .find_map(|event| match event {
+            zwp_tablet_seat_v2::Event::ToolAdded { id } => Some(id),
+            _ => None,
+        })
+        .expect("Didn't get tool")
+}
+
+fn set_tool_cursor(tool: &ZwpTabletToolV2, surface: Option<&WlSurface>, hotspot: (i32, i32)) {
+    tool.send_request(zwp_tablet_tool_v2::Request::SetCursor {
+        serial: 0,
+        surface: surface.cloned(),
+        hotspot_x: hotspot.0,
+        hotspot_y: hotspot.1,
+    })
+    .unwrap();
+}
+
+#[test]
+fn tablet_cursor_follows_scale_changes_until_hidden() {
+    let (mut f, comp, _pointer) = scaled_cursor_fixture();
+    let tool = tablet_tool(&mut f, &comp);
+    let base = super::event::cursor_base_size();
+    let surface = TestObject::<WlSurface>::from_request(
+        &comp.compositor.obj,
+        Req::<WlCompositor>::CreateSurface {},
+    );
+    let buffer = comp.create_buffer(base * 2, base * 2, Format::Argb8888);
+    set_tool_cursor(&tool, Some(&surface.obj), (10, 20));
+    surface
+        .send_request(Req::<WlSurface>::Attach {
+            buffer: Some(buffer.obj.clone()),
+            x: 0,
+            y: 0,
+        })
+        .unwrap();
+    surface.send_request(Req::<WlSurface>::Commit).unwrap();
+    f.run();
+    assert_eq!(f.testwl.tablet_cursors().last().unwrap().1, (5, 10));
+    assert_eq!(cursor_viewport(&f), (base, base));
+
+    set_scale(&mut f, 1);
+    assert_eq!(f.testwl.tablet_cursors().last().unwrap().1, (10, 20));
+    assert_eq!(cursor_viewport(&f), (-1, -1));
+
+    // Neither a hidden cursor nor a removed tool comes back.
+    set_tool_cursor(&tool, None, (0, 0));
+    f.run();
+    let requests = f.testwl.tablet_cursors().len();
+    assert_eq!(
+        f.testwl.tablet_cursors()[requests - 1].0,
+        testwl::PointerCursorRequest::Hidden
+    );
+    set_scale(&mut f, 2);
+    tool.send_request(zwp_tablet_tool_v2::Request::Destroy)
+        .unwrap();
+    f.run();
+    set_scale(&mut f, 1);
+    assert_eq!(f.testwl.tablet_cursors().len(), requests);
+}
+
+#[test]
+fn hidden_pointer_cursor_stays_hidden_after_scale_change() {
+    let (mut f, comp, pointer) = scaled_cursor_fixture();
+    comp.set_cursor(&pointer, 48, 48, (10, 20));
+    f.run();
+    pointer
+        .send_request(Req::<WlPointer>::SetCursor {
+            serial: 0,
+            surface: None,
+            hotspot_x: 0,
+            hotspot_y: 0,
+        })
+        .unwrap();
+    f.run();
+    set_scale(&mut f, 1);
+    assert_eq!(
+        f.testwl.pointer_cursor(),
+        Some(testwl::PointerCursorRequest::Hidden)
+    );
+}
+
+mod cursor_shapes {
+    use super::*;
+    use testwl::PointerCursorRequest;
+    use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::Shape;
+
+    fn fixture(
+        cursor_shape: bool,
+    ) -> (
+        TestFixture<FakeXConnection>,
+        Compositor,
+        TestObject<WlPointer>,
+    ) {
+        let mut f = TestFixture::new_pre_connect(|testwl| {
+            if cursor_shape {
+                testwl.enable_cursor_shape();
+            }
+        });
+        assert_eq!(f.satellite.supports_cursor_shapes(), cursor_shape);
+        let comp = f.compositor();
+        let pointer =
+            TestObject::<WlPointer>::from_request(&comp.seat.obj, wl_seat::Request::GetPointer {});
+        f.new_output(0, 0);
+        f.run();
+        (f, comp, pointer)
+    }
+
+    fn cursor_surface(f: &TestFixture<FakeXConnection>) -> PointerCursorRequest {
+        PointerCursorRequest::Surface(f.testwl.last_created_surface_id().unwrap())
+    }
+
+    // A cursor XFixes knows by name is drawn by the compositor from its own
+    // theme, instead of from Xwayland's image.
+    #[test]
+    fn named_x_cursor_is_forwarded_as_shape() {
+        let (mut f, comp, pointer) = fixture(true);
+        f.satellite.set_x_cursor_name(Some("xterm"));
+        comp.set_cursor(&pointer, 24, 24, (12, 12));
+        f.run();
+
+        assert_eq!(
+            f.testwl.pointer_cursor(),
+            Some(PointerCursorRequest::Shape(Shape::Text))
+        );
+    }
+
+    // The name arrives on the X connection and the image on the Wayland one, in
+    // either order; whichever comes last decides.
+    #[test]
+    fn name_arriving_after_the_image_switches_between_shape_and_image() {
+        let (mut f, comp, pointer) = fixture(true);
+        comp.set_cursor(&pointer, 24, 24, (5, 1));
+        f.run();
+        assert_eq!(f.testwl.pointer_cursor(), Some(cursor_surface(&f)));
+
+        f.satellite.set_x_cursor_name(Some("left_ptr"));
+        f.run();
+        assert_eq!(
+            f.testwl.pointer_cursor(),
+            Some(PointerCursorRequest::Shape(Shape::Default))
+        );
+
+        // An unnamed cursor (a custom image) goes back to the image, with the
+        // hotspot Xwayland gave for it.
+        f.satellite.set_x_cursor_name(None);
+        f.run();
+        assert_eq!(f.testwl.pointer_cursor(), Some(cursor_surface(&f)));
+        assert_eq!(f.testwl.cursor_hotspot(), Some((5, 1)));
+    }
+
+    #[test]
+    fn unknown_name_keeps_the_image() {
+        let (mut f, comp, pointer) = fixture(true);
+        f.satellite.set_x_cursor_name(Some("my-custom-crosshair"));
+        comp.set_cursor(&pointer, 24, 24, (12, 12));
+        f.run();
+
+        assert_eq!(f.testwl.pointer_cursor(), Some(cursor_surface(&f)));
+    }
+
+    #[test]
+    fn without_cursor_shape_support_the_image_is_used() {
+        let (mut f, comp, pointer) = fixture(false);
+        f.satellite.set_x_cursor_name(Some("xterm"));
+        comp.set_cursor(&pointer, 24, 24, (12, 12));
+        f.run();
+
+        assert_eq!(f.testwl.pointer_cursor(), Some(cursor_surface(&f)));
+        assert_eq!(f.testwl.cursor_hotspot(), Some((12, 12)));
+    }
+
+    #[test]
+    fn hidden_cursor_stays_hidden_whatever_its_name() {
+        let (mut f, comp, pointer) = fixture(true);
+        f.satellite.set_x_cursor_name(Some("left_ptr"));
+        comp.set_cursor(&pointer, 24, 24, (5, 1));
+        f.run();
+        pointer
+            .send_request(Req::<WlPointer>::SetCursor {
+                serial: 0,
+                surface: None,
+                hotspot_x: 0,
+                hotspot_y: 0,
+            })
+            .unwrap();
+        f.run();
+
+        assert_eq!(
+            f.testwl.pointer_cursor(),
+            Some(PointerCursorRequest::Hidden)
+        );
+    }
+
+    #[test]
+    fn image_replaced_by_a_shape_still_follows_scale_changes() {
+        let (mut f, comp, pointer) = fixture(true);
+        set_scale(&mut f, 2);
+        f.satellite.set_x_cursor_name(Some("xterm"));
+        comp.set_cursor(&pointer, 48, 48, (10, 20));
+        f.run();
+        set_scale(&mut f, 1);
+        assert_eq!(
+            f.testwl.pointer_cursor(),
+            Some(PointerCursorRequest::Shape(Shape::Text))
+        );
+        f.satellite.set_x_cursor_name(None);
+        f.run();
+        assert_eq!(f.testwl.cursor_hotspot(), Some((10, 20)));
+        assert_eq!(cursor_viewport(&f), (-1, -1));
+    }
+
+    // Xwayland drops its callback and asks for another when the cursor was hidden
+    // in between, so several can arrive before satellite answers.
+    #[test]
+    fn every_frame_callback_behind_a_shape_is_done() {
+        use wayland_client::protocol::wl_callback::WlCallback;
+
+        let (mut f, comp, pointer) = fixture(true);
+        f.satellite.set_x_cursor_name(Some("xterm"));
+        let surface = comp.set_cursor(&pointer, 24, 24, (12, 12));
+        f.run();
+        let callbacks = [(), ()].map(|()| {
+            comp.set_cursor_on(&pointer, &surface, 24, 24, (12, 12));
+            let callback =
+                TestObject::<WlCallback>::from_request(&surface.obj, Req::<WlSurface>::Frame {});
+            surface.send_request(Req::<WlSurface>::Commit).unwrap();
+            callback
+        });
+        f.run();
+        f.run();
+        for callback in &callbacks {
+            assert_eq!(callback.data.events.lock().unwrap().len(), 1);
+        }
+    }
+}

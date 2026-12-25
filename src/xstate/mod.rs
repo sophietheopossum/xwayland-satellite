@@ -1,3 +1,4 @@
+mod cursor_theme;
 mod settings;
 use settings::Settings;
 mod selection;
@@ -111,6 +112,20 @@ pub struct XState {
     selection_state: SelectionState,
     settings: Settings,
     max_req_bytes: usize,
+    /// The contents of `_NET_CLIENT_LIST`: the mapped windows that are not
+    /// override-redirect, in the order they were mapped.
+    client_list: Vec<x::Window>,
+    /// The contents of `_NET_CLIENT_LIST_STACKING`: the same windows, bottom to
+    /// top.
+    client_stacking: Vec<x::Window>,
+    /// Cursor names already looked up, by atom.
+    cursor_names: HashMap<u32, String>,
+    /// Theme cursor images by hash. Reading the themes takes a noticeable
+    /// moment, so it is built on a background thread started at startup;
+    /// unnamed cursors keep their image until it is ready.
+    cursor_image_index: std::sync::Arc<std::sync::OnceLock<cursor_theme::CursorImageIndex>>,
+    /// Names recognized from the images of unnamed cursors, by XFixes serial.
+    recognized_cursors: HashMap<u32, Option<&'static str>>,
 }
 
 impl XState {
@@ -163,10 +178,10 @@ impl XState {
             })
             .unwrap();
 
-        // negotiate xfixes version
+        // negotiate xfixes version (2 for cursor names)
         let reply = connection
             .wait_for_reply(connection.send_request(&xcb::xfixes::QueryVersion {
-                client_major_version: 1,
+                client_major_version: 2,
                 client_minor_version: 0,
             }))
             .unwrap();
@@ -212,6 +227,13 @@ impl XState {
                     value_list: &[x::Cw::Cursor(left_ptr)],
                 })
                 .unwrap();
+            // xcb-cursor does not name the cursors it loads.
+            if !left_ptr.is_none() {
+                connection.send_request(&xcb::xfixes::SetCursorName {
+                    cursor: left_ptr,
+                    name: b"left_ptr",
+                });
+            }
         }
 
         let wm_window = connection.generate_id();
@@ -231,6 +253,11 @@ impl XState {
             selection_state,
             settings,
             max_req_bytes,
+            client_list: Vec::new(),
+            client_stacking: Vec::new(),
+            cursor_names: HashMap::new(),
+            cursor_image_index: Default::default(),
+            recognized_cursors: HashMap::new(),
         };
         r.create_ewmh_window();
         r.set_xsettings_owner();
@@ -247,8 +274,24 @@ impl XState {
 
     pub fn server_state_setup(
         &self,
-        server_state: super::EarlyServerState,
+        mut server_state: super::EarlyServerState,
     ) -> super::RealServerState {
+        if server_state.supports_cursor_shapes() {
+            self.connection
+                .send_and_check_request(&xcb::xfixes::SelectCursorInput {
+                    window: self.root,
+                    event_mask: xcb::xfixes::CursorNotifyMask::DISPLAY_CURSOR,
+                })
+                .unwrap();
+            // CursorNotify only reports changes after the subscription.
+            if let Ok(reply) = self.connection.wait_for_reply(
+                self.connection
+                    .send_request(&xcb::xfixes::GetCursorImageAndName {}),
+            ) {
+                server_state.set_x_cursor_name(Some(&reply.name().to_utf8()));
+            }
+            self.start_cursor_image_index();
+        }
         let mut c = RealConnection::new(self.connection.clone(), self.atoms.clone());
         c.update_outputs(self.root);
         server_state.upgrade_connection(c)
@@ -264,6 +307,30 @@ impl XState {
                 data,
             })
             .unwrap();
+    }
+
+    fn publish_client_list(&self) {
+        self.set_root_property(self.atoms.client_list, x::ATOM_WINDOW, &self.client_list);
+    }
+
+    fn update_client_stacking(&mut self) {
+        let tree = self
+            .connection
+            .wait_for_reply(
+                self.connection
+                    .send_request(&x::QueryTree { window: self.root }),
+            )
+            .unwrap();
+        let stacking: Vec<_> = tree
+            .children()
+            .iter()
+            .copied()
+            .filter(|window| self.client_list.contains(window))
+            .collect();
+        if stacking != self.client_stacking {
+            self.set_root_property(self.atoms.client_list_stacking, x::ATOM_WINDOW, &stacking);
+            self.client_stacking = stacking;
+        }
     }
 
     fn create_ewmh_window(&mut self) {
@@ -285,14 +352,20 @@ impl XState {
 
         self.set_root_property(self.atoms.wm_check, x::ATOM_WINDOW, &[self.wm_window]);
         self.set_root_property(self.atoms.active_win, x::ATOM_WINDOW, &[x::Window::none()]);
+        self.publish_client_list();
+        self.set_root_property::<x::Window>(self.atoms.client_list_stacking, x::ATOM_WINDOW, &[]);
         self.set_root_property(
             self.atoms.supported,
             x::ATOM_ATOM,
             &[
                 self.atoms.active_win,
+                self.atoms.client_list,
+                self.atoms.client_list_stacking,
                 self.atoms.motif_wm_hints,
                 self.atoms.net_wm_state,
                 self.atoms.wm_fullscreen,
+                self.atoms.wm_maximized_vert,
+                self.atoms.wm_maximized_horz,
                 self.atoms.moveresize,
             ],
         );
@@ -426,8 +499,17 @@ impl XState {
                             data: &[WmState::Normal as u32, x::Window::none().resource_id()],
                         }
                     ));
+                    if !e.override_redirect() {
+                        self.client_list.push(e.window());
+                        self.publish_client_list();
+                        self.update_client_stacking();
+                    }
                 }
                 xcb::Event::X(x::Event::ConfigureNotify(e)) => {
+                    // Also sent when a window is raised.
+                    if self.client_list.contains(&e.window()) {
+                        self.update_client_stacking();
+                    }
                     server_state.reconfigure_window(e);
                 }
                 xcb::Event::X(x::Event::UnmapNotify(e)) => {
@@ -438,6 +520,11 @@ impl XState {
 
                     trace!("unmap event: {:?}", e.event());
                     server_state.unmap_window(e.window());
+                    if let Some(index) = self.client_list.iter().position(|w| *w == e.window()) {
+                        self.client_list.remove(index);
+                        self.publish_client_list();
+                        self.update_client_stacking();
+                    }
                     let active_win = self
                         .connection
                         .wait_for_reply(self.get_property_cookie(
@@ -502,17 +589,23 @@ impl XState {
                         list.push(x::ConfigWindow::Height(e.height().into()));
                     }
 
-                    unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
-                        &x::ConfigureWindow {
-                            window: e.window(),
-                            value_list: &list,
-                        }
+                    let border_width = server_state.requested_border_width(&e);
+                    unwrap_or_skip_bad_window_cont!(self.configure_window(
+                        e.window(),
+                        &list,
+                        border_width
                     ));
                 }
                 xcb::Event::X(x::Event::ClientMessage(e)) => {
                     self.handle_client_message(e, server_state);
                 }
                 xcb::Event::X(x::Event::MappingNotify(_)) => {}
+                xcb::Event::XFixes(xcb::xfixes::Event::CursorNotify(e)) => {
+                    let name = self
+                        .cursor_name(e.name())
+                        .or_else(|| self.recognize_cursor(e.cursor_serial()).map(str::to_owned));
+                    server_state.set_x_cursor_name(name.as_deref());
+                }
                 xcb::Event::RandR(xcb::randr::Event::Notify(e))
                     if matches!(e.u(), xcb::randr::NotifyData::Rc(_)) =>
                 {
@@ -526,6 +619,141 @@ impl XState {
             server_state.run();
         }
         handled
+    }
+
+    /// Applies a client's ConfigureRequest. Unless that resizes the window, the client
+    /// needs a synthetic ConfigureNotify with the result (ICCCM §4.1.5).
+    fn configure_window(
+        &self,
+        window: x::Window,
+        value_list: &[x::ConfigWindow],
+        requested_border_width: Option<u16>,
+    ) -> XResult<()> {
+        let get_geometry = x::GetGeometry {
+            drawable: x::Drawable::Window(window),
+        };
+        // Sent together to save round trips.
+        let old = self.connection.send_request(&get_geometry);
+        let configure = self
+            .connection
+            .send_request_checked(&x::ConfigureWindow { window, value_list });
+        let new = self.connection.send_request(&get_geometry);
+        let attributes = self
+            .connection
+            .send_request(&x::GetWindowAttributes { window });
+
+        let old = self.connection.wait_for_reply(old)?;
+        self.connection.check_request(configure)?;
+        let new = self.connection.wait_for_reply(new)?;
+        let attributes = self.connection.wait_for_reply(attributes)?;
+        if (old.width(), old.height()) != (new.width(), new.height()) {
+            return Ok(());
+        }
+
+        // The position is that of the outer corner, so it depends on the border width.
+        let border_width = requested_border_width.unwrap_or(new.border_width());
+        let offset = i32::from(new.border_width()) - i32::from(border_width);
+        let event = x::ConfigureNotifyEvent::new(
+            window,
+            window,
+            x::WINDOW_NONE,
+            (i32::from(new.x()) + offset) as i16,
+            (i32::from(new.y()) + offset) as i16,
+            new.width(),
+            new.height(),
+            border_width,
+            attributes.override_redirect(),
+        );
+        self.connection.send_and_check_request(&x::SendEvent {
+            propagate: false,
+            destination: x::SendEventDest::Window(window),
+            event_mask: x::EventMask::STRUCTURE_NOTIFY,
+            event: &event,
+        })?;
+        Ok(())
+    }
+
+    /// The XFixes name of a cursor, `None` for an unnamed one.
+    fn cursor_name(&mut self, atom: x::Atom) -> Option<String> {
+        if atom == x::ATOM_NONE {
+            return None;
+        }
+        let connection = &self.connection;
+        Some(
+            self.cursor_names
+                .entry(atom.resource_id())
+                .or_insert_with(|| get_atom_name(connection, atom))
+                .clone(),
+        )
+    }
+
+    /// Name an unnamed cursor by matching its image against the cursor themes
+    /// (see `cursor_theme`).
+    fn recognize_cursor(&mut self, serial: u32) -> Option<&'static str> {
+        /// Bound on remembered cursors: some clients keep creating new ones.
+        const MAX_RECOGNIZED: usize = 4096;
+
+        if let Some(name) = self.recognized_cursors.get(&serial) {
+            return *name;
+        }
+        // Not ready yet: keep the image, and try again when this cursor is
+        // displayed next.
+        let index = self.cursor_image_index.get()?;
+        let reply = self
+            .connection
+            .wait_for_reply(
+                self.connection
+                    .send_request(&xcb::xfixes::GetCursorImage {}),
+            )
+            .ok()?;
+        // The cursor may have changed again since the event was sent, or this is
+        // the first frame of an animated one (the reply is then for the whole
+        // animation, with serial 0). A later event covers it.
+        if reply.cursor_serial() != serial {
+            return None;
+        }
+        let hash = cursor_theme::image_hash(
+            (reply.width().into(), reply.height().into()),
+            (reply.xhot().into(), reply.yhot().into()),
+            reply.cursor_image(),
+        );
+        let name = index.lookup(hash);
+        debug!("unnamed cursor {serial} recognized as {name:?}");
+        if self.recognized_cursors.len() >= MAX_RECOGNIZED {
+            self.recognized_cursors.clear();
+        }
+        self.recognized_cursors.insert(serial, name);
+        name
+    }
+
+    fn start_cursor_image_index(&self) {
+        let index = self.cursor_image_index.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cursor-theme-index".into())
+            .spawn(move || {
+                let built = cursor_theme::CursorImageIndex::build(
+                    &cursor_theme::candidate_themes(),
+                    crate::server::cursor_shape::known_x_cursor_names(),
+                    &cursor_theme::search_path(),
+                );
+                let _ = index.set(built);
+            });
+        if let Err(err) = spawned {
+            warn!("could not start the cursor theme index: {err}");
+        }
+    }
+
+    /// Write `WM_STATE = NormalState` on `window`.
+    fn set_wm_state_normal(&self, window: x::Window) {
+        if let Err(e) = self.connection.send_and_check_request(&x::ChangeProperty {
+            mode: x::PropMode::Replace,
+            window,
+            property: self.atoms.wm_state,
+            r#type: self.atoms.wm_state,
+            data: &[WmState::Normal as u32, x::Window::none().resource_id()],
+        }) {
+            debug!("WM_STATE update failed ({window:?}: {e:?})");
+        }
     }
 
     fn handle_client_message(
@@ -559,13 +787,55 @@ impl XState {
 
                 trace!("_NET_WM_STATE ({action:?}) props: {prop1:?} {prop2:?}");
 
+                // Maximization is two separate states in EWMH, but xdg-shell only has a
+                // single one, so collapse a request touching either axis into one call -
+                // otherwise a Toggle naming both axes would cancel itself out.
+                let mut maximize = false;
                 for prop in [prop1, prop2] {
                     match prop {
                         x if x == self.atoms.wm_fullscreen => {
                             server_state.set_fullscreen(e.window(), action);
                         }
+                        x if x == self.atoms.wm_maximized_vert
+                            || x == self.atoms.wm_maximized_horz =>
+                        {
+                            maximize = true;
+                        }
                         _ => {}
                     }
+                }
+                if maximize {
+                    server_state.set_maximized(e.window(), action);
+                }
+            }
+            x if x == self.atoms.wm_change_state => {
+                let x::ClientMessageData::Data32(data) = e.data() else {
+                    unreachable!();
+                };
+                match WmState::try_from(data[0]) {
+                    // xdg-shell has no way to ask for the inverse of set_minimized, so
+                    // NormalState (i.e. deiconify) is something we can't act on.
+                    Ok(WmState::Iconic) => {
+                        server_state.minimize_window(e.window());
+                        // Answer the request on WM_STATE. Wine ≥ 9 records
+                        // the XIconifyWindow it just sent and refuses to send
+                        // any other window-state request (fullscreen,
+                        // maximize, configure) until the WM changes WM_STATE
+                        // in reply, so a game that iconifies itself on focus
+                        // loss — Source engine titles do — would otherwise be
+                        // unable to leave or enter fullscreen until something
+                        // unrelated (a focus change) made us rewrite the
+                        // property. xdg-shell neither confirms the minimize
+                        // nor reports the restore, so IconicState would be a
+                        // claim we could never take back; re-asserting
+                        // NormalState is the one answer that stays true from
+                        // the client's point of view and it unblocks Wine.
+                        self.set_wm_state_normal(e.window());
+                    }
+                    Ok(state) => {
+                        debug!("ignoring WM_CHANGE_STATE to {state:?} for {:?}", e.window())
+                    }
+                    Err(_) => warn!("unknown state for WM_CHANGE_STATE: {}", data[0]),
                 }
             }
             x if x == self.atoms.active_win => {
@@ -581,10 +851,31 @@ impl XState {
                     warn!("unknown direction for _NET_WM_MOVERESIZE: {}", data[2]);
                     return;
                 };
+                match direction {
+                    MoveResizeDirection::Cancel => {
+                        // xdg-shell gives us no way to abort a move/resize grab - the
+                        // compositor ends it on button release by itself - so there is
+                        // nothing to forward. GTK sends this after every drag, so don't
+                        // let it fall through to the warning below.
+                        debug!("ignoring move/resize cancel for {:?}", e.window());
+                        return;
+                    }
+                    MoveResizeDirection::SizeKeyboard | MoveResizeDirection::MoveKeyboard => {
+                        warn!(
+                            "Unimplemented window move/resize action: {direction:?} ({:?})",
+                            e.window()
+                        );
+                        return;
+                    }
+                    _ => {}
+                }
+
+                // EWMH lets a client pass 0 to mean the button is unspecified, which is
+                // what Chromium and Electron do for every titlebar drag - GTK passes the
+                // real button instead. Any other button isn't something we drive an
+                // interactive move/resize with.
                 let button = data[3];
-                // XXX: This can technically be driven by keyboard events and other mouse buttons as well,
-                // but I haven't found an application that does this yet. We'll cross that bridge when we get to it.
-                if button != 1 {
+                if button != 0 && button != 1 {
                     warn!(
                         "Attempted move/resize of {:?} with non left click button ({button})",
                         e.window()
@@ -608,12 +899,7 @@ impl XState {
                     }
                     MoveResizeDirection::SizeKeyboard
                     | MoveResizeDirection::MoveKeyboard
-                    | MoveResizeDirection::Cancel => {
-                        warn!(
-                            "Unimplemented window move/resize action: {direction:?} ({:?})",
-                            e.window()
-                        );
-                    }
+                    | MoveResizeDirection::Cancel => unreachable!(),
                 }
             }
             t => warn!(
@@ -917,8 +1203,12 @@ xcb::atoms_struct! {
         wm_pid => b"_NET_WM_PID" only_if_exists = false,
         net_wm_state => b"_NET_WM_STATE" only_if_exists = false,
         wm_fullscreen => b"_NET_WM_STATE_FULLSCREEN" only_if_exists = false,
+        wm_maximized_vert => b"_NET_WM_STATE_MAXIMIZED_VERT" only_if_exists = false,
+        wm_maximized_horz => b"_NET_WM_STATE_MAXIMIZED_HORZ" only_if_exists = false,
+        wm_change_state => b"WM_CHANGE_STATE" only_if_exists = false,
         active_win => b"_NET_ACTIVE_WINDOW" only_if_exists = false,
         client_list => b"_NET_CLIENT_LIST" only_if_exists = false,
+        client_list_stacking => b"_NET_CLIENT_LIST_STACKING" only_if_exists = false,
         supported => b"_NET_SUPPORTED" only_if_exists = false,
         motif_wm_hints => b"_MOTIF_WM_HINTS" only_if_exists = false,
         utf8_string => b"UTF8_STRING" only_if_exists = false,
@@ -1346,6 +1636,47 @@ impl RealConnection {
     fn root_window(&self) -> x::Window {
         self.connection.get_setup().roots().next().unwrap().root()
     }
+
+    /// Add or remove `atoms` from a window's `_NET_WM_STATE`, leaving every other state
+    /// already on the property alone. A plain replace would mean fullscreen and maximized
+    /// clobber each other, since they share the property.
+    fn update_net_wm_state(&mut self, window: x::Window, atoms: &[x::Atom], present: bool) {
+        let cookie = self.connection.send_request(&x::GetProperty {
+            delete: false,
+            window,
+            property: self.atoms.net_wm_state,
+            r#type: x::ATOM_ATOM,
+            long_offset: 0,
+            long_length: 32,
+        });
+        let reply = match self.connection.wait_for_reply(cookie) {
+            Ok(reply) => reply,
+            Err(e) => {
+                warn!("Failed to read _NET_WM_STATE of {window:?} ({e})");
+                return;
+            }
+        };
+
+        let mut states: Vec<x::Atom> = if reply.r#type() == x::ATOM_ATOM {
+            reply.value::<x::Atom>().to_vec()
+        } else {
+            Vec::new()
+        };
+        states.retain(|state| !atoms.contains(state));
+        if present {
+            states.extend_from_slice(atoms);
+        }
+
+        if let Err(e) = self.connection.send_and_check_request(&x::ChangeProperty {
+            mode: x::PropMode::Replace,
+            window,
+            property: self.atoms.net_wm_state,
+            r#type: x::ATOM_ATOM,
+            data: &states,
+        }) {
+            warn!("Failed to set _NET_WM_STATE on {window:?} ({e})");
+        }
+    }
 }
 
 impl XConnection for RealConnection {
@@ -1372,24 +1703,13 @@ impl XConnection for RealConnection {
     }
 
     fn set_fullscreen(&mut self, window: x::Window, fullscreen: bool) {
-        let data = if fullscreen {
-            std::slice::from_ref(&self.atoms.wm_fullscreen)
-        } else {
-            &[]
-        };
+        let fullscreen_atom = self.atoms.wm_fullscreen;
+        self.update_net_wm_state(window, &[fullscreen_atom], fullscreen);
+    }
 
-        if let Err(e) = self
-            .connection
-            .send_and_check_request(&x::ChangeProperty::<x::Atom> {
-                mode: x::PropMode::Replace,
-                window,
-                property: self.atoms.net_wm_state,
-                r#type: x::ATOM_ATOM,
-                data,
-            })
-        {
-            warn!("Failed to set fullscreen state on {window:?} ({e})");
-        }
+    fn set_maximized(&mut self, window: x::Window, maximized: bool) {
+        let maximized_atoms = [self.atoms.wm_maximized_vert, self.atoms.wm_maximized_horz];
+        self.update_net_wm_state(window, &maximized_atoms, maximized);
     }
 
     fn focus_window(&mut self, window: x::Window, output_name: Option<String>) {
