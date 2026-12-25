@@ -76,6 +76,7 @@ Additionally, satellite can *optionally* take advantage of the following protoco
 - Primary selection
 - Tablet input
 - Fractional scale
+- Cursor shape
 
 ## Troubleshooting
 
@@ -86,11 +87,24 @@ Some Java applications may present themselves as a blank screen by default with 
 `_JAVA_AWT_WM_NONREPARENTING=1` before launching it to fix this. Although `satellite` cannot automatically do this, you can configure Java to do this by adding `set _JAVA_AWT_WM_NONREPARENTING=1` to `/etc/profile.d/jre.sh`.
 
 ### Scaling/HiDPI
-For most GTK and Qt apps, xwayland-satellite should automatically scale them properly. Note that for mixed DPI monitor setups, satellite will choose
-the smallest monitor's DPI, meaning apps may have small text on other monitors.
+For most GTK and Qt apps, xwayland-satellite should automatically scale them properly.
+
+Compositor-side scaling is enabled by default. Satellite uses the highest detected output scale for X11 and lets the Wayland compositor downscale on lower-DPI outputs. This can increase the size of X11 buffers, including on lower-DPI outputs.
+
+Set `XWAYLAND_SATELLITE_BASE_SCALE=1.0` to use a 1× X11 render scale while retaining the compositor-scaling placement path. Finite numeric overrides are clamped to 1.0–8.0; invalid values are ignored.
+
+To return to the legacy scaling path, set `XWAYLAND_SATELLITE_DISABLE_COMPOSITOR_SCALING=1`. This also disables the base-scale override. Set these variables in the environment that launches satellite, not just the X11 application, and restart satellite to apply them.
+
+With fractional-scale and xdg-output v3 support, monitor DPI is derived from the
+output's physical and logical sizes. Without xdg-output v3, global X11 DPI uses
+`wl_output.scale` instead: for example, an integer scale of 2 rather than 1.5.
+Individual surfaces still use their fractional preferred scale for viewport sizing.
 
 Other miscellaneous apps (such as Wine apps) may have small text on HiDPI displays. It is application dependent on getting apps to scale properly with satellite,
 so you will have to figure out what app specific config needs to be set. See [the Arch Wiki on HiDPI](https://wiki.archlinux.org/title/HiDPI) for a good place start.
+
+Cursor images are scaled down when they look like they were drawn for the scaled size. Satellite compares them with the nominal cursor size,
+which it reads from `XCURSOR_SIZE` in its own environment (24 if unset).
 
 Satellite acts as an Xsettings manager for setting scaling related settings, but will get out of the way of other Xsettings managers.
 To manually set these settings, try [xsettingsd](https://codeberg.org/derat/xsettingsd) or another Xsettings manager.
