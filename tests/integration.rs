@@ -21,6 +21,9 @@ use xwayland_satellite as xwls;
 use xwayland_satellite::xstate::{MoveResizeDirection, WmSizeHintsFlags, WmState};
 use xwls::timespec_from_millis;
 
+/// Where the tests' X clients and satellite look for cursor themes.
+const CURSOR_PATH: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/cursor-themes");
+
 #[derive(Default)]
 struct TestDataInner {
     server_created: AtomicBool,
@@ -130,6 +133,8 @@ impl Fixture {
                 .filter_level(log::LevelFilter::Debug)
                 .parse_default_env()
                 .init();
+            // SAFETY: the first fixture sets it, before anything reads it.
+            unsafe { std::env::set_var("XCURSOR_PATH", CURSOR_PATH) };
         });
 
         let (quit_tx, quit_rx) = UnixStream::pair().unwrap();
@@ -349,6 +354,8 @@ xcb::atoms_struct! {
     struct Atoms {
         wm_protocols => b"WM_PROTOCOLS",
         net_active_window => b"_NET_ACTIVE_WINDOW",
+        net_client_list => b"_NET_CLIENT_LIST",
+        net_client_list_stacking => b"_NET_CLIENT_LIST_STACKING",
         wm_delete_window => b"WM_DELETE_WINDOW",
         net_wm_state => b"_NET_WM_STATE",
         skip_taskbar => b"_NET_WM_STATE_SKIP_TASKBAR",
@@ -546,6 +553,20 @@ impl Connection {
     }
 
     #[track_caller]
+    fn await_configure_notify(
+        &mut self,
+        window: x::Window,
+        synthetic: bool,
+    ) -> x::ConfigureNotifyEvent {
+        let xcb::Event::X(x::Event::ConfigureNotify(event)) = self.await_event() else {
+            panic!("Expected ConfigureNotify");
+        };
+        assert_eq!(event.response_type() & 0x80 != 0, synthetic, "{event:?}");
+        assert_eq!(event.window(), window);
+        event
+    }
+
+    #[track_caller]
     fn get_reply<R: xcb::Request>(
         &self,
         req: &R,
@@ -554,6 +575,21 @@ impl Connection {
         R::Cookie: xcb::CookieWithReplyChecked,
     {
         self.wait_for_reply(self.send_request(req)).unwrap()
+    }
+
+    /// The contents of a root window property that lists windows.
+    #[track_caller]
+    fn get_root_windows(&self, property: x::Atom) -> Vec<x::Window> {
+        self.get_reply(&x::GetProperty {
+            delete: false,
+            window: self.root,
+            property,
+            r#type: x::ATOM_WINDOW,
+            long_offset: 0,
+            long_length: 10,
+        })
+        .value()
+        .to_vec()
     }
 
     #[track_caller]
@@ -694,11 +730,16 @@ impl Connection {
 
     #[track_caller]
     fn send_client_message(&self, request: &x::ClientMessageEvent) {
+        self.send_to_wm(request);
+    }
+
+    #[track_caller]
+    fn send_to_wm(&self, event: &impl xcb::BaseEvent) {
         self.send_and_check_request(&x::SendEvent {
             propagate: false,
             destination: x::SendEventDest::Window(self.root),
             event_mask: x::EventMask::SUBSTRUCTURE_NOTIFY | x::EventMask::SUBSTRUCTURE_REDIRECT,
-            event: request,
+            event,
         })
         .unwrap();
     }
@@ -1027,6 +1068,189 @@ fn window_properties_after_reparent() {
 }
 
 #[test]
+fn configure_request_notifications() {
+    use x::ConfigWindow::{Height, StackMode, Width, X, Y};
+
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let toplevel = connection.new_window(connection.root, 0, 0, 100, 100, false);
+    f.map_as_toplevel(&mut connection, toplevel);
+
+    // A managed popup can move in response to ConfigureRequest.
+    let popup = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    connection.set_property(
+        popup,
+        x::ATOM_ATOM,
+        connection.atoms.win_type,
+        &[connection.atoms.win_type_popup_menu],
+    );
+    f.map_as_popup(&mut connection, popup);
+
+    for window in [toplevel, popup] {
+        connection
+            .send_and_check_request(&x::ChangeWindowAttributes {
+                window,
+                value_list: &[x::Cw::EventMask(x::EventMask::STRUCTURE_NOTIFY)],
+            })
+            .unwrap();
+    }
+
+    // The expected events are given as whether each one is synthetic.
+    let mut check = |window, request: &[x::ConfigWindow], events: &[bool], geometry| {
+        connection
+            .send_and_check_request(&x::ConfigureWindow {
+                window,
+                value_list: request,
+            })
+            .unwrap();
+        for &synthetic in events {
+            let e = connection.await_configure_notify(window, synthetic);
+            assert_eq!((e.x(), e.y(), e.width(), e.height()), geometry);
+        }
+    };
+
+    // Nothing changes: only a synthetic event.
+    let size = [Width(100), Height(100)];
+    check(toplevel, &size, &[true], (0, 0, 100, 100));
+    check(toplevel, &[X(50)], &[true], (0, 0, 100, 100));
+    let restack = [StackMode(x::StackMode::Above)];
+    check(toplevel, &restack, &[true], (0, 0, 100, 100));
+
+    // Resized: only a real event. Another one would fail the next check.
+    check(toplevel, &[Width(120)], &[false], (0, 0, 120, 100));
+    let size = [Y(10), Height(30)];
+    check(popup, &size, &[false], (0, 10, 20, 30));
+
+    // Moved: a real event, then a synthetic one.
+    let position = [X(15), Height(30)];
+    check(popup, &position, &[false, true], (15, 10, 20, 30));
+    check(toplevel, &[X(50)], &[true], (0, 0, 120, 100));
+}
+
+#[test]
+fn redirected_resize_reports_unchanged_geometry() {
+    let f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 30, false);
+    connection
+        .send_and_check_request(&x::ChangeWindowAttributes {
+            window,
+            value_list: &[x::Cw::EventMask(
+                x::EventMask::STRUCTURE_NOTIFY | x::EventMask::RESIZE_REDIRECT,
+            )],
+        })
+        .unwrap();
+
+    // Xwayland redirects satellite's resize back to us, leaving the size unchanged.
+    connection
+        .send_and_check_request(&x::ConfigureWindow {
+            window,
+            value_list: &[x::ConfigWindow::Width(40)],
+        })
+        .unwrap();
+    let xcb::Event::X(x::Event::ResizeRequest(request)) = connection.await_event() else {
+        panic!("Expected ResizeRequest");
+    };
+    assert_eq!(request.width(), 40);
+    let event = connection.await_configure_notify(window, true);
+    assert_eq!((event.width(), event.height()), (20, 30));
+}
+
+#[test]
+fn synthetic_configure_notify_uses_requested_border_width() {
+    use x::ConfigWindow::{BorderWidth, Width};
+
+    let f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.generate_id();
+    connection
+        .send_and_check_request(&x::CreateWindow {
+            wid: window,
+            parent: connection.root,
+            depth: 0,
+            x: 1,
+            y: 7,
+            width: 20,
+            height: 30,
+            border_width: 2,
+            class: x::WindowClass::InputOutput,
+            visual: connection.visual,
+            value_list: &[x::Cw::EventMask(x::EventMask::STRUCTURE_NOTIFY)],
+        })
+        .unwrap();
+
+    // A request sent by the client itself only counts for the fields in its mask.
+    connection.send_to_wm(&x::ConfigureRequestEvent::new(
+        x::StackMode::Above,
+        connection.root,
+        window,
+        x::WINDOW_NONE,
+        0,
+        0,
+        0,
+        0,
+        0,
+        x::ConfigWindowMask::STACK_MODE,
+    ));
+    let event = connection.await_configure_notify(window, true);
+    assert_eq!((event.x(), event.y(), event.border_width()), (1, 7, 2));
+
+    // The inner origin stays at (3, 9) even when the requested border changes.
+    for (change, expected) in [
+        (Width(20), (1, 7, 2)),
+        (BorderWidth(4), (-1, 5, 4)),
+        (Width(20), (-1, 5, 4)),
+        (BorderWidth(0), (3, 9, 0)),
+        (Width(20), (3, 9, 0)),
+    ] {
+        connection
+            .send_and_check_request(&x::ConfigureWindow {
+                window,
+                value_list: &[change],
+            })
+            .unwrap();
+        let event = connection.await_configure_notify(window, true);
+        assert!(!event.override_redirect());
+        assert_eq!((event.x(), event.y(), event.border_width()), expected);
+        assert_eq!((event.width(), event.height()), (20, 30));
+    }
+}
+
+#[test]
+fn synthetic_configure_request_preserves_override_redirect() {
+    let f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let request = x::ConfigureRequestEvent::new(
+        x::StackMode::Above,
+        connection.root,
+        window,
+        x::WINDOW_NONE,
+        0,
+        0,
+        20,
+        20,
+        0,
+        x::ConfigWindowMask::STACK_MODE,
+    );
+
+    for override_redirect in [true, false] {
+        connection
+            .send_and_check_request(&x::ChangeWindowAttributes {
+                window,
+                value_list: &[
+                    x::Cw::OverrideRedirect(override_redirect),
+                    x::Cw::EventMask(x::EventMask::STRUCTURE_NOTIFY),
+                ],
+            })
+            .unwrap();
+        connection.send_to_wm(&request);
+        let event = connection.await_configure_notify(window, true);
+        assert_eq!(event.override_redirect(), override_redirect);
+    }
+}
+
+#[test]
 fn input_focus() {
     let mut f = Fixture::new();
     let mut connection = Connection::new(&f.display);
@@ -1106,6 +1330,75 @@ fn input_focus() {
     check_focus(x::WINDOW_NONE);
 
     f.wm_delete_window(&mut connection, win1, surface1);
+}
+
+#[test]
+fn client_list() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let client_list =
+        |connection: &Connection| connection.get_root_windows(connection.atoms.net_client_list);
+    assert!(client_list(&connection).is_empty());
+
+    // In mapping order, not creation order.
+    let second = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let first = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    f.map_as_toplevel(&mut connection, first);
+    f.map_as_toplevel(&mut connection, second);
+    assert_eq!(client_list(&connection), [first, second]);
+
+    // Neither override-redirect windows nor children of other windows.
+    let menu = connection.new_window(connection.root, 0, 0, 20, 20, true);
+    let child = connection.new_window(first, 0, 0, 10, 10, false);
+    connection.map_window(menu);
+    connection.map_window(child);
+    f.wait_and_dispatch();
+    assert_eq!(client_list(&connection), [first, second]);
+
+    connection
+        .send_and_check_request(&x::ReparentWindow {
+            window: second,
+            parent: first,
+            x: 0,
+            y: 0,
+        })
+        .unwrap();
+    f.wait_and_dispatch();
+    assert_eq!(client_list(&connection), [first]);
+
+    connection.destroy_window(first);
+    f.wait_and_dispatch();
+    assert!(client_list(&connection).is_empty());
+}
+
+#[test]
+fn client_list_stacking() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let stacking = |connection: &Connection| {
+        connection.get_root_windows(connection.atoms.net_client_list_stacking)
+    };
+    assert!(stacking(&connection).is_empty());
+
+    let a = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface_a = f.map_as_toplevel(&mut connection, a);
+    let b = connection.new_window(connection.root, 0, 0, 20, 20, false);
+    let surface_b = f.map_as_toplevel(&mut connection, b);
+
+    // The window under the pointer is raised, so it has to be last.
+    for (surface, order) in [
+        (surface_a, [b, a]),
+        (surface_b, [a, b]),
+        (surface_a, [b, a]),
+    ] {
+        f.testwl.move_pointer_to(surface, 5.0, 5.0);
+        f.wait_and_dispatch();
+        assert_eq!(stacking(&connection), order);
+    }
+
+    connection.destroy_window(a);
+    f.wait_and_dispatch();
+    assert_eq!(stacking(&connection), [b]);
 }
 
 #[test]
@@ -2521,6 +2814,298 @@ fn rotated_output() {
 }
 
 const BTN_LEFT: u32 = 0x110;
+
+/// X cursors shown by real clients, on a compositor with cursor shapes.
+mod x_cursors {
+    use super::*;
+    use std::sync::MutexGuard;
+    use testwl::{PointerCursorRequest, ShownCursorImage};
+    use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::Shape;
+    use xcb_util_cursor::{Cursor, CursorContext};
+
+    /// An Xcursor file with an opaque 24x24 frame for each of `seeds`.
+    fn xcursor_file(seeds: &[u32]) -> Vec<u8> {
+        const IMAGE: u32 = 0xfffd_0002;
+        let frames = seeds.len() as u32;
+        let mut words = vec![16, 0x1_0000, frames];
+        for frame in 0..frames {
+            words.extend([IMAGE, 24, 16 + 12 * frames + frame * (36 + 24 * 24 * 4)]);
+        }
+        for seed in seeds {
+            words.extend([36, IMAGE, 24, 1, 24, 24, 3, 5, 100]);
+            words.extend((0..24 * 24).map(|i: u32| 0xff00_0000 | (seed << 12) | i));
+        }
+        let mut out = b"Xcur".to_vec();
+        out.extend(words.into_iter().flat_map(u32::to_le_bytes));
+        out
+    }
+
+    /// Write the theme every test loads its cursors from, with `default_cursor`
+    /// as the file of the default cursor. Nobody else may use it meanwhile.
+    fn write_theme(default_cursor: &[u8]) -> MutexGuard<'static, ()> {
+        static THEME: Mutex<()> = Mutex::new(());
+        let guard = THEME.lock().unwrap_or_else(|err| err.into_inner());
+        let cursors = std::path::Path::new(CURSOR_PATH).join("default/cursors");
+        let _ = std::fs::remove_dir_all(&cursors);
+        std::fs::create_dir_all(&cursors).unwrap();
+        std::fs::write(cursors.join("default"), default_cursor).unwrap();
+        for (seed, name) in ["text", "grab", "all-resize", "ew-resize"]
+            .into_iter()
+            .enumerate()
+        {
+            std::fs::write(cursors.join(name), xcursor_file(&[seed as u32 + 2])).unwrap();
+        }
+        std::fs::write(cursors.join("wait"), xcursor_file(&[10, 11])).unwrap();
+        // Adwaita links `move`, `hand1` and `fleur` like this, Breeze `e-resize`.
+        for (name, target) in [
+            ("left_ptr", "default"),
+            ("move", "default"),
+            ("xterm", "text"),
+            ("hand1", "grab"),
+            ("fleur", "all-resize"),
+            ("e-resize", "ew-resize"),
+        ] {
+            std::os::unix::fs::symlink(target, cursors.join(name)).unwrap();
+        }
+        guard
+    }
+
+    struct Client {
+        f: Fixture,
+        connection: Connection,
+        window: x::Window,
+        surface: testwl::SurfaceId,
+        _theme: MutexGuard<'static, ()>,
+    }
+
+    impl Client {
+        /// A window under the pointer.
+        fn new(theme: MutexGuard<'static, ()>) -> Self {
+            let mut f = Fixture::new_preset(|testwl| testwl.enable_cursor_shape());
+            let mut connection = Connection::new(&f.display);
+            connection.get_reply(&xcb::xfixes::QueryVersion {
+                client_major_version: 2,
+                client_minor_version: 0,
+            });
+            let window = connection.new_window(connection.root, 0, 0, 100, 100, false);
+            let surface = f.map_as_toplevel(&mut connection, window);
+            f.testwl.move_pointer_to(surface, 10., 10.);
+            f.wait_and_dispatch();
+            Self {
+                f,
+                connection,
+                window,
+                surface,
+                _theme: theme,
+            }
+        }
+
+        fn name_cursor(&self, cursor: x::Cursor, name: &str) {
+            self.connection
+                .send_and_check_request(&xcb::xfixes::SetCursorName {
+                    cursor,
+                    name: name.as_bytes(),
+                })
+                .unwrap();
+        }
+
+        /// The theme's cursor `file`, without a name.
+        fn theme_cursor(&self, file: &str) -> x::Cursor {
+            let screen = self.connection.get_setup().roots().next().unwrap();
+            let ctx = CursorContext::new(&self.connection.inner, screen).unwrap();
+            let cursor = ctx.load_cursor(Cursor::Custom(file.into()));
+            assert!(!cursor.is_none(), "{file} did not load");
+            cursor
+        }
+
+        /// A black square no theme has, without a name.
+        fn custom_cursor(&self, size: u16, hotspot: u16) -> x::Cursor {
+            let connection = &self.connection;
+            let pixmap: x::Pixmap = connection.generate_id();
+            connection
+                .send_and_check_request(&x::CreatePixmap {
+                    depth: 1,
+                    pid: pixmap,
+                    drawable: x::Drawable::Window(connection.root),
+                    width: size,
+                    height: size,
+                })
+                .unwrap();
+            let gc: x::Gcontext = connection.generate_id();
+            connection
+                .send_and_check_request(&x::CreateGc {
+                    cid: gc,
+                    drawable: x::Drawable::Pixmap(pixmap),
+                    value_list: &[x::Gc::Foreground(1)],
+                })
+                .unwrap();
+            connection
+                .send_and_check_request(&x::PolyFillRectangle {
+                    drawable: x::Drawable::Pixmap(pixmap),
+                    gc,
+                    rectangles: &[x::Rectangle {
+                        x: 0,
+                        y: 0,
+                        width: size,
+                        height: size,
+                    }],
+                })
+                .unwrap();
+            let cid: x::Cursor = connection.generate_id();
+            connection
+                .send_and_check_request(&x::CreateCursor {
+                    cid,
+                    source: pixmap,
+                    mask: pixmap,
+                    fore_red: 0,
+                    fore_green: 0,
+                    fore_blue: 0,
+                    back_red: 0,
+                    back_green: 0,
+                    back_blue: 0,
+                    x: hotspot,
+                    y: hotspot,
+                })
+                .unwrap();
+            cid
+        }
+
+        /// Use `cursor` on the window and return what the compositor was told.
+        fn show(&mut self, cursor: x::Cursor) -> PointerCursorRequest {
+            self.connection
+                .send_and_check_request(&x::ChangeWindowAttributes {
+                    window: self.window,
+                    value_list: &[x::Cw::Cursor(cursor)],
+                })
+                .unwrap();
+            self.f.wait_and_dispatch();
+            self.f.testwl.pointer_cursor().unwrap()
+        }
+
+        /// The themes are read in the background; cursors without a name are
+        /// recognized from then on.
+        fn wait_for_theme_index(&mut self) {
+            for _ in 0..40 {
+                let text = self.theme_cursor("text");
+                if self.show(text) == PointerCursorRequest::Shape(Shape::Text) {
+                    return;
+                }
+                let other = self.custom_cursor(8, 0);
+                self.show(other);
+            }
+            panic!("the theme's text cursor was never recognized");
+        }
+    }
+
+    #[test]
+    fn named_cursors_become_shapes_that_look_the_same() {
+        let mut client = Client::new(write_theme(&xcursor_file(&[1])));
+        let text = client.theme_cursor("xterm");
+        client.name_cursor(text, "xterm");
+        assert_eq!(client.show(text), PointerCursorRequest::Shape(Shape::Text));
+
+        // Four arrows, but `move` is the plain arrow in this theme.
+        let fleur = client.theme_cursor("fleur");
+        client.name_cursor(fleur, "fleur");
+        assert!(matches!(
+            client.show(fleur),
+            PointerCursorRequest::Surface(_)
+        ));
+    }
+
+    #[test]
+    fn unnamed_theme_cursors_are_recognized() {
+        let mut client = Client::new(write_theme(&xcursor_file(&[1])));
+        client.wait_for_theme_index();
+        for (file, shape) in [
+            ("left_ptr", Shape::Default),
+            ("grab", Shape::Grab),
+            ("ew-resize", Shape::EwResize),
+        ] {
+            let cursor = client.theme_cursor(file);
+            assert_eq!(
+                client.show(cursor),
+                PointerCursorRequest::Shape(shape),
+                "{file}"
+            );
+        }
+        let custom = client.custom_cursor(24, 3);
+        assert!(matches!(
+            client.show(custom),
+            PointerCursorRequest::Surface(_)
+        ));
+    }
+
+    #[test]
+    fn animated_cursors_are_recognized() {
+        let mut client = Client::new(write_theme(&xcursor_file(&[1])));
+        client.wait_for_theme_index();
+        let wait = client.theme_cursor("wait");
+        // XFixes reports the frames without this name.
+        client.name_cursor(wait, "wait");
+        let shape = PointerCursorRequest::Shape(Shape::Wait);
+        assert!((0..40).any(|_| client.show(wait) == shape));
+    }
+
+    #[test]
+    fn unnamed_cursor_after_a_shape_shows_its_own_image() {
+        let mut client = Client::new(write_theme(&xcursor_file(&[1])));
+        for (name, size) in [("left_ptr", 20), ("xterm", 30)] {
+            let cursor = client.custom_cursor(size, 2);
+            client.name_cursor(cursor, name);
+            assert!(matches!(
+                client.show(cursor),
+                PointerCursorRequest::Shape(_)
+            ));
+        }
+        let before = client.f.testwl.shown_cursor_images().len();
+        let brush = client.custom_cursor(40, 7);
+        client.show(brush);
+        let shown = &client.f.testwl.shown_cursor_images()[before..];
+        assert_eq!(
+            shown.last(),
+            Some(&ShownCursorImage {
+                size: (40, 40),
+                hotspot: (7, 7)
+            })
+        );
+        // The one just replaced may still be there for a moment, no older one.
+        assert!(
+            shown.iter().all(|image| image.size.0 >= 30),
+            "an old cursor came back: {shown:?}"
+        );
+    }
+
+    #[test]
+    fn shapes_leave_no_frame_callbacks_behind() {
+        let mut client = Client::new(write_theme(&xcursor_file(&[1])));
+        let arrow = client.custom_cursor(20, 2);
+        client.name_cursor(arrow, "left_ptr");
+        client.show(arrow);
+        for _ in 0..5 {
+            let surface = client.f.testwl.get_surface_data(client.surface).unwrap();
+            let surface = surface.surface.clone();
+            let pointer = client.f.testwl.pointer();
+            pointer.leave(25, &surface);
+            pointer.frame();
+            client.f.wait_and_dispatch();
+            client.f.testwl.move_pointer_to(client.surface, 10., 10.);
+            client.f.wait_and_dispatch();
+        }
+        let held = client.f.testwl.held_frame_callbacks();
+        assert!(held <= 1, "{held} callbacks were never answered");
+    }
+
+    #[test]
+    fn unreadable_default_cursor_is_not_fatal() {
+        for contents in [&b""[..], b"not a cursor"] {
+            let mut client = Client::new(write_theme(contents));
+            let text = client.theme_cursor("xterm");
+            client.name_cursor(text, "xterm");
+            assert_eq!(client.show(text), PointerCursorRequest::Shape(Shape::Text));
+        }
+    }
+}
 
 #[test]
 fn client_init_move() {
