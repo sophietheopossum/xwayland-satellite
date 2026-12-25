@@ -19,6 +19,7 @@ pub trait XConnection: Sized + 'static {
 
     fn set_window_dims(&mut self, window: x::Window, dims: PendingSurfaceState) -> bool;
     fn set_fullscreen(&mut self, window: x::Window, fullscreen: bool);
+    fn set_maximized(&mut self, window: x::Window, maximized: bool);
     fn focus_window(&mut self, window: x::Window, output_name: Option<String>);
     fn send_take_focus(&mut self, window: x::Window);
     fn close_window(&mut self, window: x::Window);
@@ -39,6 +40,12 @@ pub trait RunData {
     fn listenfds(&mut self) -> Vec<OwnedFd>;
     fn flags(&self) -> &[String] {
         &[]
+    }
+    fn compositor_scaling(&self) -> bool {
+        false
+    }
+    fn base_scale_override(&self) -> Option<f64> {
+        None
     }
     fn server(&self) -> Option<UnixStream> {
         None
@@ -156,7 +163,13 @@ pub fn main(mut data: impl RunData) -> Option<()> {
         }
     };
 
-    let mut server_state = EarlyServerState::new(dh, data.server(), connection);
+    let mut server_state = EarlyServerState::new(
+        dh,
+        data.server(),
+        connection,
+        data.compositor_scaling(),
+        data.base_scale_override(),
+    );
     server_state.run();
 
     // Remove the lifetimes on our fds to avoid borrowing issues, since we know they will exist for
@@ -249,17 +262,23 @@ pub fn main(mut data: impl RunData) -> Option<()> {
             continue;
         }
 
-        match poll(&mut fds, None) {
-            Ok(_) => {
-                if !fds[3].revents().is_empty() {
-                    let status = xwayland_exit_code(&mut quit_rx);
-                    if status != ExitStatus::default() {
-                        error!("Xwayland exited early with {status}");
-                    }
-                    return None;
-                }
+        let is_quit = match xstate.poll_events([
+            PollFd::from_borrowed_fd(server_fd, PollFlags::IN),
+            PollFd::new(&xsock_wl, PollFlags::IN),
+            PollFd::from_borrowed_fd(display_fd, PollFlags::IN),
+            PollFd::new(&quit_rx, PollFlags::IN),
+        ]) {
+            Ok(quit) => quit,
+            Err(error) if error == rustix::io::Errno::INTR => continue,
+            Err(error) => panic!("Poll failed: {error:?}"),
+        };
+
+        if is_quit {
+            let status = xwayland_exit_code(&mut quit_rx);
+            if status != ExitStatus::default() {
+                error!("Xwayland exited early with {status}");
             }
-            Err(other) => panic!("Poll failed: {other:?}"),
+            return None;
         }
     }
 }
