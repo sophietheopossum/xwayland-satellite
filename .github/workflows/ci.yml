@@ -31,7 +31,7 @@ jobs:
             Cargo.toml
           sparse-checkout-cone-mode: false
       - id: set-vars
-        run: ./.github/workflows/set-vars.sh ${GITHUB_REPOSITORY@L}
+        run: ./.github/workflows/set-vars.sh "${GITHUB_REPOSITORY@L}"
     outputs:
       msrv: ${{ steps.set-vars.outputs.msrv }}
       should-build: ${{ steps.set-vars.outputs.should_build == 'true' && github.event_name == 'push' }}

@@ -5,6 +5,12 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
+use wayland_protocols::ext::data_control::v1::server::{
+    ext_data_control_device_v1::{self, ExtDataControlDeviceV1},
+    ext_data_control_manager_v1::{self, ExtDataControlManagerV1},
+    ext_data_control_offer_v1::{self, ExtDataControlOfferV1},
+    ext_data_control_source_v1::{self, ExtDataControlSourceV1},
+};
 use wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
 use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
 use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1;
@@ -12,12 +18,20 @@ use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection
 use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 use wayland_protocols::{
     wp::{
+        cursor_shape::v1::server::{
+            wp_cursor_shape_device_v1::{self, WpCursorShapeDeviceV1},
+            wp_cursor_shape_manager_v1::{self, WpCursorShapeManagerV1},
+        },
         fractional_scale::v1::server::{
             wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
             wp_fractional_scale_v1::{self, WpFractionalScaleV1},
         },
-        linux_dmabuf::zv1::server::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+        linux_dmabuf::zv1::server::{
+zwp_linux_buffer_params_v1::{self as params, ZwpLinuxBufferParamsV1},
+zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1},
+},
         pointer_constraints::zv1::server::{
+            zwp_confined_pointer_v1::{self, ZwpConfinedPointerV1},
             zwp_locked_pointer_v1::{self, ZwpLockedPointerV1},
             zwp_pointer_constraints_v1::{self, ZwpPointerConstraintsV1},
         },
@@ -79,6 +93,7 @@ use wayland_server::{
         wl_keyboard::{self, WlKeyboard},
         wl_output::{self, WlOutput},
         wl_pointer::{self, WlPointer},
+        wl_region::WlRegion,
         wl_seat::{self, WlSeat},
         wl_shm::WlShm,
         wl_shm_pool::WlShmPool,
@@ -108,6 +123,7 @@ pub struct Viewport {
 pub struct SurfaceData {
     pub surface: WlSurface,
     pub buffer: Option<WlBuffer>,
+    pub commits: usize,
     pub last_damage: Option<BufferDamage>,
     pub role: Option<SurfaceRole>,
     pub last_enter_serial: Option<u32>,
@@ -115,6 +131,53 @@ pub struct SurfaceData {
     pub viewport: Option<Viewport>,
     pub moving: bool,
     pub resizing: Option<xdg_toplevel::ResizeEdge>,
+    pub minimized: bool,
+    /// Outputs the surface has been sent wl_surface.enter for.
+    pub entered: Vec<WlOutput>,
+    pub input_region: Option<RegionRects>,
+    pending_input_region: Option<Option<RegionRects>>,
+}
+
+type RegionRects = Vec<(i32, i32, i32, i32)>;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct RegionState {
+    rects: RegionRects,
+}
+
+impl RegionState {
+    fn snapshot(region: Option<WlRegion>) -> Option<RegionRects> {
+        region.map(|r| {
+            let data = r.data::<Arc<Mutex<RegionState>>>().unwrap();
+            data.lock().unwrap().rects.clone()
+        })
+    }
+
+    fn subtract(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        for (l, t, w, h) in std::mem::take(&mut self.rects) {
+            let r = l + w;
+            let b = t + h;
+            let x1 = l.max(x);
+            let y1 = t.max(y);
+            let x2 = r.min(x + width);
+            let y2 = b.min(y + height);
+            if x1 >= x2 || y1 >= y2 {
+                self.rects.push((l, t, w, h));
+                continue;
+            }
+            // Keep the strips outside the intersection.
+            for rect in [
+                (l, t, w, y1 - t),
+                (l, y2, w, b - y2),
+                (l, y1, x1 - l, y2 - y1),
+                (x2, y1, r - x2, y2 - y1),
+            ] {
+                if rect.2 > 0 && rect.3 > 0 {
+                    self.rects.push(rect);
+                }
+            }
+        }
+    }
 }
 
 impl SurfaceData {
@@ -220,6 +283,11 @@ impl From<&WlSurface> for SurfaceId {
         Self(value.id().protocol_id())
     }
 }
+impl From<&SurfaceId> for SurfaceId {
+    fn from(value: &SurfaceId) -> Self {
+        *value
+    }
+}
 
 #[derive(Hash, Clone, Copy, Eq, PartialEq)]
 struct PositionerId(u32);
@@ -248,13 +316,64 @@ struct ActivationTokenData {
     constructed: bool,
 }
 
-pub struct LockedPointer {
+pub struct PointerConstraint<T> {
+    pub object: T,
     pub surface: SurfaceId,
     pub cursor_hint: Option<Vec2f>,
+    pub region: Option<RegionRects>,
+    pending_region: Option<Option<RegionRects>>,
+    pending_hint: Option<Vec2f>,
 }
+
+impl<T> PointerConstraint<T> {
+    fn new(object: T, surface: &WlSurface, region: Option<WlRegion>) -> Self {
+        Self {
+            object,
+            surface: SurfaceId::from(surface),
+            cursor_hint: None,
+            region: RegionState::snapshot(region),
+            pending_region: None,
+            pending_hint: None,
+        }
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        if self.surface == SurfaceId::from(surface) {
+            if let Some(region) = self.pending_region.take() {
+                self.region = region;
+            }
+            if let Some(hint) = self.pending_hint.take() {
+                self.cursor_hint = Some(hint);
+            }
+        }
+    }
+}
+
+pub type LockedPointer = PointerConstraint<ZwpLockedPointerV1>;
+pub type ConfinedPointer = PointerConstraint<ZwpConfinedPointerV1>;
+
 struct PointerState {
     pointer: WlPointer,
     locked: Option<LockedPointer>,
+    confined: Option<ConfinedPointer>,
+    cursor_hotspot: Option<(i32, i32)>,
+    cursor: Option<PointerCursorRequest>,
+}
+
+/// A cursor image drawn from a surface.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ShownCursorImage {
+    pub size: (i32, i32),
+    pub hotspot: (i32, i32),
+}
+
+/// The last cursor request for a pointer or tablet tool. A pointer's comes from
+/// `wl_pointer.set_cursor` or `wp_cursor_shape_device_v1.set_shape`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PointerCursorRequest {
+    Hidden,
+    Surface(SurfaceId),
+    Shape(wp_cursor_shape_device_v1::Shape),
 }
 
 struct State {
@@ -268,20 +387,25 @@ struct State {
     last_output: Option<WlOutput>,
     last_output_global: Option<GlobalId>,
     output_counter: u32,
-    callbacks: Vec<WlCallback>,
+    defer_output_name: bool,
+    callbacks: Vec<(SurfaceId, WlCallback)>,
+    shown_cursor_images: Vec<ShownCursorImage>,
     seat: Option<WlSeat>,
     pointer: Option<PointerState>,
     keyboard: Option<KeyboardState>,
     touch: Option<WlTouch>,
     tablet: Option<ZwpTabletV2>,
     tablet_tool: Option<ZwpTabletToolV2>,
+    tablet_cursors: Vec<(PointerCursorRequest, (i32, i32))>,
     configure_serial: u32,
-    clipboard: Option<WlDataSource>,
-    primary: Option<ZwpPrimarySelectionSourceV1>,
+    selections: [SeatSelection; 2],
+    hold_offer_pipe: Option<std::sync::mpsc::Sender<OwnedFd>>,
     data_device_man: Option<WlDataDeviceManager>,
     data_device: Option<WlDataDevice>,
     primary_man: Option<ZwpPrimarySelectionDeviceManagerV1>,
     primary_device: Option<ZwpPrimarySelectionDeviceV1>,
+    control_data_device_man: Option<ExtDataControlManagerV1>,
+    control_devices: Vec<ExtDataControlDeviceV1>,
     xdg_activation: Option<XdgActivationV1>,
     valid_tokens: HashSet<String>,
     token_counter: u32,
@@ -300,20 +424,25 @@ impl Default for State {
             last_output: None,
             last_output_global: None,
             output_counter: 0,
+            defer_output_name: false,
             callbacks: Vec::new(),
+            shown_cursor_images: Vec::new(),
             seat: None,
             pointer: None,
             keyboard: None,
             touch: None,
             tablet: None,
             tablet_tool: None,
+            tablet_cursors: Vec::new(),
             configure_serial: 0,
-            clipboard: None,
-            primary: None,
+            selections: Default::default(),
+            hold_offer_pipe: None,
             primary_man: None,
             primary_device: None,
             data_device_man: None,
             data_device: None,
+            control_data_device_man: None,
+            control_devices: Vec::new(),
             xdg_activation: None,
             valid_tokens: HashSet::new(),
             token_counter: 0,
@@ -335,7 +464,7 @@ impl State {
         toplevel.states = states.clone();
         let states: Vec<u8> = states
             .into_iter()
-            .map(|state| u32::from(state) as u8)
+            .flat_map(|state| u32::from(state).to_ne_bytes())
             .collect();
         toplevel.toplevel.configure(width, height, states);
         toplevel.xdg.configure(last_serial);
@@ -376,14 +505,30 @@ impl State {
         self.keyboard.as_ref()?.current_focus
     }
 
+    /// Mirrors the compositor-side focus/serial check for
+    /// `wl_data_device.set_selection` and `zwp_primary_selection_device_v1.set_selection`:
+    /// the request is only accepted while the client has a focused surface whose last
+    /// keyboard enter serial is not newer than the given serial.
+    /// Rejected requests are ignored without cancelling the unpublished source.
+    fn keyboard_serial_valid(&self, serial: u32) -> bool {
+        let Some(focused) = self.get_focused() else {
+            return false;
+        };
+        self.surfaces
+            .get(&focused)
+            .and_then(|surface| surface.last_enter_serial)
+            .is_some_and(|last_enter| serial >= last_enter)
+    }
+
     #[track_caller]
-    fn configure_popup(&mut self, surface_id: SurfaceId) {
+    fn configure_popup(&mut self, surface_id: SurfaceId, adjusted: Option<Vec2>) {
         let surface = self.surfaces.get_mut(&surface_id).unwrap();
         let Some(SurfaceRole::Popup(p)) = &mut surface.role else {
             panic!("Surface does not have popup role: {:?}", surface.role);
         };
         let PositionerState { size, offset, .. } = &p.positioner_state;
         let size = size.unwrap();
+        let offset = adjusted.as_ref().unwrap_or(offset);
         p.popup.configure(offset.x, offset.y, size.x, size.y);
         p.xdg.configure(self.configure_serial);
         self.configure_serial += 1;
@@ -435,10 +580,8 @@ pub struct Server {
     state: State,
     client: Option<Client>,
     decorations_global: GlobalId,
+    control_global: GlobalId,
 }
-
-pub trait SendDataForMimeFn: FnMut(&str, &mut Server) -> bool {}
-impl<T> SendDataForMimeFn for T where T: FnMut(&str, &mut Server) -> bool {}
 
 impl Server {
     pub fn new(noops: bool) -> Self {
@@ -471,15 +614,18 @@ impl Server {
         dh.create_global::<State, WlSubcompositor, _>(1, ());
         dh.create_global::<State, WlShm, _>(1, ());
         dh.create_global::<State, XdgWmBase, _>(6, ());
-        dh.create_global::<State, WlSeat, _>(5, ());
+        dh.create_global::<State, WlSeat, _>(6, ());
         dh.create_global::<State, WlDataDeviceManager, _>(3, ());
         dh.create_global::<State, ZwpPrimarySelectionDeviceManagerV1, _>(1, ());
+        let control_global = dh.create_global::<State, ExtDataControlManagerV1, _>(1, ());
         dh.create_global::<State, ZwpTabletManagerV2, _>(1, ());
         dh.create_global::<State, XdgActivationV1, _>(1, ());
         let decorations_global = dh.create_global::<State, ZxdgDecorationManagerV1, _>(1, ());
         dh.create_global::<State, WpViewporter, _>(1, ());
         dh.create_global::<State, ZwpPointerConstraintsV1, _>(1, ());
-        global_noop!(ZwpLinuxDmabufV1);
+        if noops {
+            dh.create_global::<State, ZwpLinuxDmabufV1, _>(2, ());
+        }
         global_noop!(ZwpRelativePointerManagerV1);
         global_noop!(WpLinuxDrmSyncobjManagerV1);
 
@@ -538,6 +684,7 @@ impl Server {
             state: State::default(),
             client: None,
             decorations_global,
+            control_global,
         }
     }
 
@@ -558,7 +705,35 @@ impl Server {
 
     pub fn dispatch(&mut self) {
         self.display.dispatch_clients(&mut self.state).unwrap();
-        for callback in std::mem::take(&mut self.state.callbacks) {
+        // Like a compositor, only draw (and answer the frame callback of) a cursor surface
+        // while it is the pointer's cursor.
+        let shown = self.state.pointer.as_ref().and_then(|p| match p.cursor {
+            Some(PointerCursorRequest::Surface(id)) => Some((id, p.cursor_hotspot.unwrap())),
+            _ => None,
+        });
+        if let Some((id, hotspot)) = shown
+            && let Some(buffer) = self.state.surfaces.get(&id).and_then(|s| s.buffer.as_ref())
+            && let Some(size) = self.state.buffers.get(buffer)
+        {
+            let image = ShownCursorImage {
+                size: (size.x, size.y),
+                hotspot,
+            };
+            if self.state.shown_cursor_images.last() != Some(&image) {
+                self.state.shown_cursor_images.push(image);
+            }
+        }
+        for (id, callback) in std::mem::take(&mut self.state.callbacks) {
+            let not_displayed = shown.is_none_or(|(shown, _)| shown != id)
+                && self
+                    .state
+                    .surfaces
+                    .get(&id)
+                    .is_some_and(|s| matches!(s.role, None | Some(SurfaceRole::Cursor)));
+            if not_displayed {
+                self.state.callbacks.push((id, callback));
+                continue;
+            }
             callback.done(self.state.begin.elapsed().as_millis().try_into().unwrap());
         }
         self.display.flush_clients().unwrap();
@@ -640,7 +815,13 @@ impl Server {
 
     #[track_caller]
     pub fn configure_popup(&mut self, surface_id: SurfaceId) {
-        self.state.configure_popup(surface_id);
+        self.state.configure_popup(surface_id, None);
+        self.display.flush_clients().unwrap();
+    }
+
+    #[track_caller]
+    pub fn configure_popup_at(&mut self, surface_id: SurfaceId, offset: Vec2) {
+        self.state.configure_popup(surface_id, Some(offset));
         self.display.flush_clients().unwrap();
     }
 
@@ -662,195 +843,178 @@ impl Server {
         self.state.pointer.as_ref().map(|p| &p.pointer).unwrap()
     }
 
+    /// The last cursor request for the pointer.
+    #[track_caller]
+    pub fn pointer_cursor(&self) -> Option<PointerCursorRequest> {
+        self.state.pointer.as_ref().unwrap().cursor.clone()
+    }
+
+    /// Every cursor requested for the tablet tool, with its hotspot.
+    pub fn tablet_cursors(&self) -> &[(PointerCursorRequest, (i32, i32))] {
+        &self.state.tablet_cursors
+    }
+
+    pub fn enable_cursor_shape(&mut self) {
+        self.dh
+            .create_global::<State, WpCursorShapeManagerV1, _>(1, ());
+        self.display.flush_clients().unwrap();
+    }
+
+    /// Every cursor image drawn from a surface so far, in order.
+    pub fn shown_cursor_images(&self) -> &[ShownCursorImage] {
+        &self.state.shown_cursor_images
+    }
+
+    /// Frame callbacks of surfaces that are not displayed.
+    pub fn held_frame_callbacks(&self) -> usize {
+        self.state.callbacks.len()
+    }
+
+    /// Hotspot of the last `wl_pointer.set_cursor` request.
+    #[track_caller]
+    pub fn cursor_hotspot(&self) -> Option<(i32, i32)> {
+        self.state.pointer.as_ref().unwrap().cursor_hotspot
+    }
+
     #[track_caller]
     pub fn locked_pointer(&self) -> Option<&LockedPointer> {
         self.state.pointer.as_ref().unwrap().locked.as_ref()
     }
 
-    #[track_caller]
-    pub fn data_source_mimes(&self) -> Vec<String> {
-        let Some(selection) = &self.state.clipboard else {
-            panic!("No selection set on data device");
-        };
-
-        let data: &Mutex<DataSourceData> = selection.data().unwrap();
-        let data = data.lock().unwrap();
-        data.mimes.to_vec()
+    pub fn confined_region(&self) -> Option<&RegionRects> {
+        self.confined_pointer()?.region.as_ref()
     }
 
-    #[track_caller]
-    pub fn primary_source_mimes(&self) -> Vec<String> {
-        let Some(selection) = &self.state.primary else {
-            panic!("No selection set on primary device");
-        };
-
-        let data: &Mutex<DataSourceData> = selection.data().unwrap();
-        let data = data.lock().unwrap();
-        data.mimes.to_vec()
+    pub fn confined_pointer(&self) -> Option<&ConfinedPointer> {
+        self.state.pointer.as_ref().unwrap().confined.as_ref()
     }
 
-    fn paste_impl(
+    pub fn source_backend(&self, kind: SelectionKind) -> Option<SelectionBackend> {
+        self.state.selections[kind as usize]
+            .source
+            .as_ref()
+            .map(|source| match source {
+                SelectionSource::Control(_) => SelectionBackend::ExtDataControl,
+                _ => SelectionBackend::Core,
+            })
+    }
+
+    pub fn source_mimes(&self, kind: SelectionKind) -> Vec<String> {
+        self.state.selections[kind as usize]
+            .source
+            .as_ref()
+            .expect("no selection source")
+            .mimes()
+    }
+
+    pub fn paste_data(
         &mut self,
-        data: &Mutex<DataSourceData>,
-        mut send_data_for_mime: impl SendDataForMimeFn,
-        mut send_selection: impl FnMut(String, std::os::unix::io::BorrowedFd),
+        kind: SelectionKind,
+        mut send_data_for_mime: impl FnMut(&str, &mut Server) -> bool,
     ) -> Vec<PasteData> {
-        struct PendingData {
-            rx: std::fs::File,
-            data: Vec<u8>,
-        }
-        type PendingRet = Vec<(String, Option<PendingData>)>;
-        let mut pending_ret: PendingRet = {
-            data.lock()
-                .unwrap()
-                .mimes
-                .iter()
-                .rev()
-                .map(|mime| (mime.clone(), None))
-                .collect()
-        };
+        let mut result = Vec::new();
+        for mime_type in self.source_mimes(kind) {
+            let rx = self.request_selection_pipe(kind, &mime_type);
 
-        let mut ret = Vec::new();
-        while let Some((mime, pending)) = pending_ret.pop() {
-            let mut pending = pending.unwrap_or_else(|| {
-                let (rx, tx) = rustix::pipe::pipe().unwrap();
-                send_selection(mime.clone(), tx.as_fd());
-                drop(tx);
-
-                let rx = std::fs::File::from(rx);
-                PendingData {
-                    rx,
-                    data: Vec::new(),
-                }
+            // Drain the pipe while the sender runs, including between INCR chunks.
+            let reader = std::thread::spawn(move || {
+                let mut data = Vec::new();
+                std::fs::File::from(rx).read_to_end(&mut data).unwrap();
+                data
             });
-
-            self.display.flush_clients().unwrap();
-            let transfer_complete = send_data_for_mime(&mime, self);
-            if transfer_complete {
-                pending.rx.read_to_end(&mut pending.data).unwrap();
-                ret.push(PasteData {
-                    mime_type: mime,
-                    data: pending.data,
-                });
-            } else {
-                loop {
-                    match pending.rx.read(&mut pending.data) {
-                        Ok(0) => break,
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(e) => panic!("Failed reading data for mime {mime}: {e:?}"),
-                    }
-                }
-                pending_ret.push((mime, Some(pending)));
+            while !send_data_for_mime(&mime_type, self) {
                 self.dispatch();
             }
+            result.push(PasteData {
+                mime_type,
+                data: reader.join().unwrap(),
+            });
         }
-
-        ret
+        result
     }
 
-    #[track_caller]
-    pub fn clipboard_paste_data(
-        &mut self,
-        send_data_for_mime: impl SendDataForMimeFn,
-    ) -> Vec<PasteData> {
-        let Some(selection) = self.state.clipboard.take() else {
-            panic!("No selection set on data device");
-        };
-
-        let ret = self.paste_impl(
-            selection.data().unwrap(),
-            send_data_for_mime,
-            |mime_type, fd| selection.send(mime_type, fd),
-        );
-        self.state.clipboard = Some(selection);
-        ret
-    }
-
-    #[track_caller]
-    pub fn primary_paste_data(
-        &mut self,
-        send_data_for_mime: impl SendDataForMimeFn,
-    ) -> Vec<PasteData> {
-        let Some(selection) = self.state.primary.take() else {
-            panic!("No selection set on primary data device");
-        };
-
-        let ret = self.paste_impl(
-            selection.data().unwrap(),
-            send_data_for_mime,
-            |mime_type, fd| selection.send(mime_type, fd),
-        );
-        self.state.primary = Some(selection);
-        ret
-    }
-
-    pub fn data_source_exists(&self) -> bool {
-        self.state.clipboard.is_none()
-    }
-
-    #[track_caller]
-    pub fn create_data_offer(&mut self, data: Vec<PasteData>) {
-        let Some(dev) = &self.state.data_device else {
-            panic!("No data device created");
-        };
-
-        if let Some(selection) = self.state.clipboard.take() {
-            selection.cancelled();
-        }
-
-        let mimes: Vec<_> = data.iter().map(|m| m.mime_type.clone()).collect();
-        let offer = self
-            .client
+    pub fn request_selection_pipe(&mut self, kind: SelectionKind, mime: &str) -> OwnedFd {
+        let (reader, writer) = rustix::pipe::pipe().unwrap();
+        self.state.selections[kind as usize]
+            .source
             .as_ref()
-            .unwrap()
-            .create_resource::<_, _, State>(&self.dh, 3, data)
-            .unwrap();
-        dev.data_offer(&offer);
-        for mime in mimes {
-            offer.offer(mime);
+            .expect("no selection source")
+            .send(mime.into(), writer.as_fd());
+        self.display.flush_clients().unwrap();
+        reader
+    }
+
+    pub fn hold_next_offer_pipe(&mut self) -> std::sync::mpsc::Receiver<OwnedFd> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        assert!(self.state.hold_offer_pipe.replace(sender).is_none());
+        receiver
+    }
+
+    pub fn create_offer(&mut self, kind: SelectionKind, data: Vec<PasteData>) {
+        let client = self.client.as_ref().unwrap();
+        match kind {
+            SelectionKind::Clipboard => {
+                let device = self.state.data_device.as_ref().unwrap();
+                let offer = client
+                    .create_resource::<WlDataOffer, _, State>(&self.dh, 3, data.clone())
+                    .unwrap();
+                device.data_offer(&offer);
+                for item in &data {
+                    offer.offer(item.mime_type.clone());
+                }
+                device.selection(Some(&offer));
+            }
+            SelectionKind::Primary => {
+                let device = self.state.primary_device.as_ref().unwrap();
+                let offer = client
+                    .create_resource::<ZwpPrimarySelectionOfferV1, _, State>(
+                        &self.dh,
+                        1,
+                        data.clone(),
+                    )
+                    .unwrap();
+                device.data_offer(&offer);
+                for item in &data {
+                    offer.offer(item.mime_type.clone());
+                }
+                device.selection(Some(&offer));
+            }
         }
-        dev.selection(Some(&offer));
+        self.set_control_offer(kind, Some(data));
+    }
+
+    /// Replace the selection and notify just the focus-independent devices.
+    pub fn set_control_offer(&mut self, kind: SelectionKind, contents: Option<Vec<PasteData>>) {
+        self.state.selections[kind as usize].cancel_source();
+        self.send_control_offer(kind, contents);
+    }
+
+    /// Send the offer separately so tests can dispatch it before cancellation.
+    pub fn send_control_offer(&mut self, kind: SelectionKind, contents: Option<Vec<PasteData>>) {
+        self.state.selections[kind as usize].contents = contents;
+        self.announce_control_selection(kind);
+    }
+
+    pub fn announce_control_selection(&mut self, kind: SelectionKind) {
+        for device in &self.state.control_devices {
+            self.state.announce_control_selection(
+                &self.dh,
+                self.client.as_ref().unwrap(),
+                device,
+                kind,
+            );
+        }
         self.display.flush_clients().unwrap();
     }
 
-    #[track_caller]
-    pub fn create_primary_offer(&mut self, data: Vec<PasteData>) {
-        let Some(dev) = &self.state.primary_device else {
-            panic!("No primary device created");
-        };
-
-        if let Some(selection) = self.state.primary.take() {
-            selection.cancelled();
-        }
-
-        let mimes: Vec<_> = data.iter().map(|m| m.mime_type.clone()).collect();
-        let offer = self
-            .client
-            .as_ref()
-            .unwrap()
-            .create_resource::<_, _, State>(&self.dh, 1, data)
-            .unwrap();
-        dev.data_offer(&offer);
-        for mime in mimes {
-            offer.offer(mime);
-        }
-        dev.selection(Some(&offer));
+    pub fn cancel_previous_source(&mut self, kind: SelectionKind) {
+        self.state.selections[kind as usize].cancel_source();
         self.display.flush_clients().unwrap();
     }
 
-    #[track_caller]
     pub fn empty_data_offer(&mut self) {
-        let Some(dev) = &self.state.data_device else {
-            panic!("No data device created");
-        };
-
-        if let Some(selection) = self.state.clipboard.take() {
-            selection.cancelled();
-        }
-
-        dev.selection(None);
-        self.display.flush_clients().unwrap();
+        self.state.data_device.as_ref().unwrap().selection(None);
+        self.set_control_offer(SelectionKind::Clipboard, None);
     }
 
     #[track_caller]
@@ -861,6 +1025,10 @@ impl Server {
         pointer.pointer.enter(24, &data.surface, x, y);
         pointer.pointer.frame();
         self.display.flush_clients().unwrap();
+    }
+
+    pub fn defer_next_output_name(&mut self) {
+        self.state.defer_output_name = true;
     }
 
     pub fn new_output(&mut self) {
@@ -895,8 +1063,49 @@ impl Server {
     }
 
     pub fn move_surface_to_output(&mut self, surface: SurfaceId, output: &WlOutput) {
-        let data = self.state.surfaces.get(&surface).expect("No such surface");
+        let data = self
+            .state
+            .surfaces
+            .get_mut(&surface)
+            .expect("No such surface");
+        // Real compositors send wl_surface.leave for outputs a moved surface
+        // is no longer on; model that so output-anchoring logic in the
+        // client under test behaves as it would in production.
+        let previously_entered = std::mem::take(&mut data.entered);
+        // Leave every output except the target.
+        for old in &previously_entered {
+            if old.id() != output.id() {
+                data.surface.leave(old);
+            }
+        }
+        // Enter the target, unless the surface was already on it. This is
+        // independent of the leaves above: a surface moving off one output
+        // still gets an enter for the one it is moving to.
+        if !previously_entered.iter().any(|o| o.id() == output.id()) {
+            data.surface.enter(output);
+        }
+        data.entered.push(output.clone());
+        self.display.flush_clients().unwrap();
+    }
+
+    /// Send `wl_surface.enter` for an additional output, leaving the surface
+    /// on every output it is already on.
+    ///
+    /// This models a surface straddling two outputs - a window overlapping a
+    /// boundary, or a bounding box sweeping across one during an animation.
+    /// [`Self::move_surface_to_output`] cannot express it, because it leaves
+    /// every other output by design.
+    pub fn add_surface_to_output(&mut self, surface: SurfaceId, output: &WlOutput) {
+        let data = self
+            .state
+            .surfaces
+            .get_mut(&surface)
+            .expect("No such surface");
+        if data.entered.iter().any(|o| o.id() == output.id()) {
+            return;
+        }
         data.surface.enter(output);
+        data.entered.push(output.clone());
         self.display.flush_clients().unwrap();
     }
 
@@ -971,6 +1180,16 @@ impl Server {
             .remove_global::<State>(self.decorations_global.clone());
     }
 
+    pub fn disable_ext_data_control_global(&self) {
+        self.display
+            .handle()
+            .remove_global::<State>(self.control_global.clone());
+    }
+
+    pub fn buffer_count(&self) -> usize {
+        self.state.buffers.len()
+    }
+
     #[track_caller]
     pub fn get_buffer_dimensions(&self, buffer: &WlBuffer) -> Vec2 {
         *self
@@ -981,12 +1200,100 @@ impl Server {
     }
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum SelectionBackend {
+    Core,
+    ExtDataControl,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SelectionKind {
+    Clipboard,
+    Primary,
+}
+
+#[derive(Clone, PartialEq)]
+enum SelectionSource {
+    Clipboard(WlDataSource),
+    Primary(ZwpPrimarySelectionSourceV1),
+    Control(ExtDataControlSourceV1),
+}
+
+impl SelectionSource {
+    fn mimes(&self) -> Vec<String> {
+        let data: &Mutex<DataSourceData> = match self {
+            Self::Clipboard(s) => s.data(),
+            Self::Primary(s) => s.data(),
+            Self::Control(s) => s.data(),
+        }
+        .unwrap();
+        data.lock().unwrap().mimes.clone()
+    }
+
+    fn send(&self, mime: String, fd: BorrowedFd<'_>) {
+        match self {
+            Self::Clipboard(s) => s.send(mime, fd),
+            Self::Primary(s) => s.send(mime, fd),
+            Self::Control(s) => s.send(mime, fd),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SeatSelection {
+    source: Option<SelectionSource>,
+    // Kept separately so a test can delay cancellation of the previous source.
+    contents: Option<Vec<PasteData>>,
+}
+
+impl SeatSelection {
+    fn cancel_source(&mut self) {
+        match self.source.take() {
+            Some(SelectionSource::Clipboard(s)) => s.cancelled(),
+            Some(SelectionSource::Primary(s)) => s.cancelled(),
+            Some(SelectionSource::Control(s)) => s.cancelled(),
+            None => {}
+        }
+    }
+
+    fn set_source(&mut self, source: Option<SelectionSource>) {
+        self.cancel_source();
+        self.source = source;
+        self.contents = None;
+    }
+
+    fn source_destroyed(&mut self, source: &SelectionSource) {
+        if self.source.as_ref() == Some(source) {
+            self.source = None;
+        }
+    }
+}
+
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct PasteData {
     pub mime_type: String,
     pub data: Vec<u8>,
 }
 
+impl State {
+    fn send_offer_data(&mut self, items: &[PasteData], mime: &str, fd: OwnedFd) {
+        let item = items
+            .iter()
+            .find(|item| item.mime_type == mime)
+            .unwrap_or_else(|| panic!("Invalid mime type: {mime}"));
+        if let Some(sender) = self.hold_offer_pipe.take() {
+            sender.send(fd).unwrap();
+            return;
+        }
+        match PipeWriter::from(fd).write_all(&item.data) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(e) => panic!("Failed to write paste data: {e:?}"),
+        }
+    }
+}
+
+simple_global_dispatch!(ZwpLinuxDmabufV1);
 simple_global_dispatch!(WlShm);
 simple_global_dispatch!(WlCompositor);
 simple_global_dispatch!(WlSubcompositor);
@@ -1064,7 +1371,35 @@ macro_rules! unhandled {
 
 unhandled!(ZwpTabletSeatV2);
 unhandled!(ZwpTabletV2);
-unhandled!(ZwpTabletToolV2);
+
+impl Dispatch<ZwpTabletToolV2, ()> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &ZwpTabletToolV2,
+        request: <ZwpTabletToolV2 as Resource>::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_tablet_tool_v2::Request::SetCursor {
+                surface,
+                hotspot_x,
+                hotspot_y,
+                ..
+            } => state.tablet_cursors.push((
+                surface.map_or(PointerCursorRequest::Hidden, |surface| {
+                    PointerCursorRequest::Surface(SurfaceId::from(&surface))
+                }),
+                (hotspot_x, hotspot_y),
+            )),
+            zwp_tablet_tool_v2::Request::Destroy => {}
+            other => todo!("unhandled tablet tool request: {other:?}"),
+        }
+    }
+}
+
 unhandled!(ZwpTabletPadV2);
 unhandled!(ZwpTabletPadGroupV2);
 unhandled!(ZwpTabletPadRingV2);
@@ -1102,7 +1437,10 @@ impl Dispatch<ZxdgOutputV1, WlOutput> for State {
     ) {
         match request {
             zxdg_output_v1::Request::Destroy => {
-                state.outputs.get_mut(output).unwrap().xdg = None;
+                // The client may release xdg_output after global removal.
+                if let Some(output) = state.outputs.get_mut(output) {
+                    output.xdg = None;
+                }
             }
             other => todo!("unhandled request: {other:?}"),
         }
@@ -1121,7 +1459,9 @@ impl GlobalDispatch<WlOutput, ()> for State {
         let output = data_init.init(resource, ());
         state.output_counter += 1;
         let name = format!("WL-{}", state.output_counter);
-        output.name(name.clone());
+        if !std::mem::take(&mut state.defer_output_name) {
+            output.name(name.clone());
+        }
         output.done();
         state.outputs.insert(
             output.clone(),
@@ -1140,12 +1480,12 @@ impl Dispatch<WlOutput, ()> for State {
         _: &mut Self,
         _: &Client,
         _: &WlOutput,
-        _: <WlOutput as Resource>::Request,
+        request: <WlOutput as Resource>::Request,
         _: &(),
         _: &DisplayHandle,
         _: &mut wayland_server::DataInit<'_, Self>,
     ) {
-        unreachable!();
+        assert!(matches!(request, wl_output::Request::Release));
     }
 }
 
@@ -1190,7 +1530,7 @@ impl Dispatch<ZwpPrimarySelectionDeviceManagerV1, ()> for State {
 
 impl Dispatch<ZwpPrimarySelectionOfferV1, Vec<PasteData>> for State {
     fn request(
-        _: &mut Self,
+        state: &mut Self,
         _: &Client,
         _: &ZwpPrimarySelectionOfferV1,
         request: <ZwpPrimarySelectionOfferV1 as Resource>::Request,
@@ -1201,12 +1541,7 @@ impl Dispatch<ZwpPrimarySelectionOfferV1, Vec<PasteData>> for State {
         use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_offer_v1::Request;
         match request {
             Request::Receive { mime_type, fd } => {
-                let pos = data
-                    .iter()
-                    .position(|data| data.mime_type == mime_type)
-                    .unwrap_or_else(|| panic!("Invalid mime type: {mime_type}"));
-
-                PipeWriter::from(fd).write_all(&data[pos].data).unwrap();
+                state.send_offer_data(data, &mime_type, fd);
             }
             Request::Destroy => {}
             other => todo!("{other:?}"),
@@ -1218,7 +1553,7 @@ impl Dispatch<ZwpPrimarySelectionSourceV1, Mutex<DataSourceData>> for State {
     fn request(
         state: &mut Self,
         _: &Client,
-        _: &ZwpPrimarySelectionSourceV1,
+        source: &ZwpPrimarySelectionSourceV1,
         request: <ZwpPrimarySelectionSourceV1 as Resource>::Request,
         data: &Mutex<DataSourceData>,
         _: &DisplayHandle,
@@ -1230,7 +1565,8 @@ impl Dispatch<ZwpPrimarySelectionSourceV1, Mutex<DataSourceData>> for State {
                 data.lock().unwrap().mimes.push(mime_type);
             }
             Request::Destroy => {
-                state.primary = None;
+                state.selections[SelectionKind::Primary as usize]
+                    .source_destroyed(&SelectionSource::Primary(source.clone()));
             }
             _ => todo!("{request:?}"),
         }
@@ -1249,8 +1585,12 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, WlSeat> for State {
     ) {
         use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1::Request;
         match request {
-            Request::SetSelection { source, .. } => {
-                state.primary = source;
+            Request::SetSelection { source, serial } => {
+                if !state.keyboard_serial_valid(serial) {
+                    return;
+                }
+                state.selections[SelectionKind::Primary as usize]
+                    .set_source(source.map(SelectionSource::Primary));
             }
             Request::Destroy => {
                 state.primary_device = None;
@@ -1275,7 +1615,7 @@ impl GlobalDispatch<WlDataDeviceManager, ()> for State {
 
 impl Dispatch<WlDataOffer, Vec<PasteData>> for State {
     fn request(
-        _: &mut Self,
+        state: &mut Self,
         _: &Client,
         _: &WlDataOffer,
         request: <WlDataOffer as Resource>::Request,
@@ -1285,12 +1625,7 @@ impl Dispatch<WlDataOffer, Vec<PasteData>> for State {
     ) {
         match request {
             wl_data_offer::Request::Receive { mime_type, fd } => {
-                let pos = data
-                    .iter()
-                    .position(|data| data.mime_type == mime_type)
-                    .unwrap_or_else(|| panic!("Invalid mime type: {mime_type}"));
-
-                PipeWriter::from(fd).write_all(&data[pos].data).unwrap();
+                state.send_offer_data(data, &mime_type, fd);
             }
             wl_data_offer::Request::Destroy => {}
             other => todo!("unhandled request: {other:?}"),
@@ -1302,7 +1637,7 @@ impl Dispatch<WlDataSource, Mutex<DataSourceData>> for State {
     fn request(
         state: &mut Self,
         _: &Client,
-        _: &WlDataSource,
+        source: &WlDataSource,
         request: <WlDataSource as Resource>::Request,
         data: &Mutex<DataSourceData>,
         _: &DisplayHandle,
@@ -1314,7 +1649,8 @@ impl Dispatch<WlDataSource, Mutex<DataSourceData>> for State {
                 data.mimes.push(mime_type);
             }
             wl_data_source::Request::Destroy => {
-                state.clipboard = None;
+                state.selections[SelectionKind::Clipboard as usize]
+                    .source_destroyed(&SelectionSource::Clipboard(source.clone()));
             }
             other => todo!("unhandled request {other:?}"),
         }
@@ -1332,8 +1668,12 @@ impl Dispatch<WlDataDevice, WlSeat> for State {
         _: &mut wayland_server::DataInit<'_, Self>,
     ) {
         match request {
-            wl_data_device::Request::SetSelection { source, .. } => {
-                state.clipboard = source;
+            wl_data_device::Request::SetSelection { source, serial } => {
+                if !state.keyboard_serial_valid(serial) {
+                    return;
+                }
+                state.selections[SelectionKind::Clipboard as usize]
+                    .set_source(source.map(SelectionSource::Clipboard));
             }
             wl_data_device::Request::Release => {
                 state.data_device = None;
@@ -1365,6 +1705,160 @@ impl Dispatch<WlDataDeviceManager, ()> for State {
     }
 }
 
+impl GlobalDispatch<ExtDataControlManagerV1, ()> for State {
+    fn bind(
+        state: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: wayland_server::New<ExtDataControlManagerV1>,
+        _: &(),
+        data_init: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        state.control_data_device_man = Some(data_init.init(resource, ()));
+    }
+}
+
+impl State {
+    fn announce_control_selection(
+        &self,
+        dh: &DisplayHandle,
+        client: &Client,
+        device: &ExtDataControlDeviceV1,
+        kind: SelectionKind,
+    ) {
+        let selection = &self.selections[kind as usize];
+        let data = selection.contents.clone().or_else(|| {
+            selection.source.as_ref().map(|source| {
+                source
+                    .mimes()
+                    .into_iter()
+                    .map(|mime_type| PasteData {
+                        mime_type,
+                        data: Vec::new(),
+                    })
+                    .collect()
+            })
+        });
+        let offer = data.map(|data| {
+            let offer = client
+                .create_resource::<ExtDataControlOfferV1, _, State>(dh, 1, data)
+                .unwrap();
+            device.data_offer(&offer);
+            for mime in offer.data::<Vec<PasteData>>().unwrap() {
+                offer.offer(mime.mime_type.clone());
+            }
+            offer
+        });
+        match kind {
+            SelectionKind::Clipboard => device.selection(offer.as_ref()),
+            SelectionKind::Primary => device.primary_selection(offer.as_ref()),
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlManagerV1, ()> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        _: &ExtDataControlManagerV1,
+        request: <ExtDataControlManagerV1 as Resource>::Request,
+        _: &(),
+        dh: &DisplayHandle,
+        data_init: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            ext_data_control_manager_v1::Request::CreateDataSource { id } => {
+                data_init.init(id, DataSourceData::default().into());
+            }
+            ext_data_control_manager_v1::Request::GetDataDevice { id, seat } => {
+                let device = data_init.init(id, seat);
+                state.announce_control_selection(dh, client, &device, SelectionKind::Clipboard);
+                state.announce_control_selection(dh, client, &device, SelectionKind::Primary);
+                state.control_devices.push(device);
+            }
+            ext_data_control_manager_v1::Request::Destroy => {
+                state.control_data_device_man = None;
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlSourceV1, Mutex<DataSourceData>> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        source: &ExtDataControlSourceV1,
+        request: <ExtDataControlSourceV1 as Resource>::Request,
+        data: &Mutex<DataSourceData>,
+        _: &DisplayHandle,
+        _: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            ext_data_control_source_v1::Request::Offer { mime_type } => {
+                data.lock().unwrap().mimes.push(mime_type);
+            }
+            ext_data_control_source_v1::Request::Destroy => {
+                let source = SelectionSource::Control(source.clone());
+                for selection in &mut state.selections {
+                    selection.source_destroyed(&source);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlOfferV1, Vec<PasteData>> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &ExtDataControlOfferV1,
+        request: <ExtDataControlOfferV1 as Resource>::Request,
+        data: &Vec<PasteData>,
+        _: &DisplayHandle,
+        _: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            ext_data_control_offer_v1::Request::Receive { mime_type, fd } => {
+                state.send_offer_data(data, &mime_type, fd);
+            }
+            ext_data_control_offer_v1::Request::Destroy => {}
+            other => todo!("unhandled request: {other:?}"),
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlDeviceV1, WlSeat> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        device: &ExtDataControlDeviceV1,
+        request: <ExtDataControlDeviceV1 as Resource>::Request,
+        _: &WlSeat,
+        _: &DisplayHandle,
+        _: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            // Data-control is the focus-independent path. A single server-side
+            // selection per kind is shared between the core and control protocols,
+            // so installing one here replaces whatever the other protocol published.
+            ext_data_control_device_v1::Request::SetSelection { source } => {
+                state.selections[SelectionKind::Clipboard as usize]
+                    .set_source(source.map(SelectionSource::Control));
+            }
+            ext_data_control_device_v1::Request::SetPrimarySelection { source } => {
+                state.selections[SelectionKind::Primary as usize]
+                    .set_source(source.map(SelectionSource::Control));
+            }
+            ext_data_control_device_v1::Request::Destroy => {
+                state.control_devices.retain(|d| d != device);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
 impl GlobalDispatch<WlSeat, ()> for State {
     fn bind(
         state: &mut Self,
@@ -1375,7 +1869,11 @@ impl GlobalDispatch<WlSeat, ()> for State {
         data_init: &mut wayland_server::DataInit<'_, Self>,
     ) {
         let seat = data_init.init(resource, ());
-        seat.capabilities(wl_seat::Capability::Pointer | wl_seat::Capability::Keyboard);
+        seat.capabilities(
+            wl_seat::Capability::Pointer
+                | wl_seat::Capability::Keyboard
+                | wl_seat::Capability::Touch,
+        );
         state.seat = Some(seat);
     }
 }
@@ -1395,6 +1893,9 @@ impl Dispatch<WlSeat, ()> for State {
                 state.pointer = Some(PointerState {
                     pointer: data_init.init(id, ()),
                     locked: None,
+                    confined: None,
+                    cursor_hotspot: None,
+                    cursor: None,
                 });
             }
             wl_seat::Request::GetKeyboard { id } => {
@@ -1423,7 +1924,19 @@ impl Dispatch<WlPointer, ()> for State {
         _: &mut wayland_server::DataInit<'_, Self>,
     ) {
         match request {
-            wl_pointer::Request::SetCursor { surface, .. } => {
+            wl_pointer::Request::SetCursor {
+                surface,
+                hotspot_x,
+                hotspot_y,
+                ..
+            } => {
+                if let Some(pointer) = state.pointer.as_mut() {
+                    pointer.cursor_hotspot = Some((hotspot_x, hotspot_y));
+                    pointer.cursor = Some(match &surface {
+                        Some(surface) => PointerCursorRequest::Surface(SurfaceId::from(surface)),
+                        None => PointerCursorRequest::Hidden,
+                    });
+                }
                 if let Some(surface) = surface {
                     let data = state.surfaces.get_mut(&SurfaceId::from(&surface)).unwrap();
 
@@ -1499,7 +2012,7 @@ impl Dispatch<XdgPopup, SurfaceId> for State {
                     &state.positioners[&PositionerId(positioner.id().protocol_id())];
                 p.positioner_state = positioner_data.clone();
                 p.popup.repositioned(token);
-                state.configure_popup(*surface_id);
+                state.configure_popup(*surface_id, None);
             }
             other => todo!("unhandled request {other:?}"),
         }
@@ -1550,7 +2063,9 @@ impl Dispatch<XdgToplevel, SurfaceId> for State {
                 let Some(SurfaceRole::Toplevel(toplevel)) = &mut data.role else {
                     unreachable!();
                 };
-                toplevel.states.push(xdg_toplevel::State::Fullscreen);
+                if !toplevel.states.contains(&xdg_toplevel::State::Fullscreen) {
+                    toplevel.states.push(xdg_toplevel::State::Fullscreen);
+                }
                 let states = toplevel.states.clone();
                 state.configure_toplevel(*surface_id, 100, 100, states);
             }
@@ -1570,6 +2085,38 @@ impl Dispatch<XdgToplevel, SurfaceId> for State {
                 toplevel.states.swap_remove(pos);
                 let states = toplevel.states.clone();
                 state.configure_toplevel(*surface_id, 100, 100, states);
+            }
+            xdg_toplevel::Request::SetMaximized => {
+                let data = state.surfaces.get_mut(surface_id).unwrap();
+                let Some(SurfaceRole::Toplevel(toplevel)) = &mut data.role else {
+                    unreachable!();
+                };
+                if !toplevel.states.contains(&xdg_toplevel::State::Maximized) {
+                    toplevel.states.push(xdg_toplevel::State::Maximized);
+                }
+                let states = toplevel.states.clone();
+                state.configure_toplevel(*surface_id, 100, 100, states);
+            }
+            xdg_toplevel::Request::UnsetMaximized => {
+                let data = state.surfaces.get_mut(surface_id).unwrap();
+                let Some(SurfaceRole::Toplevel(toplevel)) = &mut data.role else {
+                    unreachable!();
+                };
+                let Some(pos) = toplevel
+                    .states
+                    .iter()
+                    .copied()
+                    .position(|p| p == xdg_toplevel::State::Maximized)
+                else {
+                    return;
+                };
+                toplevel.states.swap_remove(pos);
+                let states = toplevel.states.clone();
+                state.configure_toplevel(*surface_id, 100, 100, states);
+            }
+            xdg_toplevel::Request::SetMinimized => {
+                let data = state.surfaces.get_mut(surface_id).unwrap();
+                data.minimized = true;
             }
             xdg_toplevel::Request::Destroy => {}
             xdg_toplevel::Request::SetTitle { title } => {
@@ -1654,7 +2201,7 @@ impl Dispatch<XdgSurface, SurfaceId> for State {
                     .size
                     .is_none_or(|size| size.x <= 0 || size.y <= 0)
                 {
-                    // TODO: figure out why the client.kill here doesn't make satellite print the error message
+                    // Log here because satellite may miss the error on disconnect.
                     let message =
                         format!("positioner had an invalid size {:?}", positioner_state.size);
                     eprintln!("{message}");
@@ -1754,7 +2301,7 @@ impl Dispatch<XdgPositioner, ()> for State {
         match request {
             xdg_positioner::Request::SetSize { width, height } => {
                 if width <= 0 || height <= 0 {
-                    // TODO: figure out why the client.kill here doesn't make satellite print the error message
+                    // Log here because satellite may miss the error on disconnect.
                     let message = format!("positioner had an invalid size {width}x{height}");
                     eprintln!("{message}");
                     client.kill(
@@ -1896,6 +2443,94 @@ impl Dispatch<WlShmPool, ()> for State {
     }
 }
 
+impl Dispatch<ZwpLinuxDmabufV1, ()> for State {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &ZwpLinuxDmabufV1,
+        request: zwp_linux_dmabuf_v1::Request,
+        _: &(),
+        _: &DisplayHandle,
+        init: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            zwp_linux_dmabuf_v1::Request::CreateParams { params_id } => {
+                init.init(params_id, OnceLock::<u32>::new());
+            }
+            zwp_linux_dmabuf_v1::Request::Destroy => {}
+            other => panic!("unexpected dmabuf request {other:?}"),
+        }
+    }
+}
+
+impl Dispatch<ZwpLinuxBufferParamsV1, OnceLock<u32>> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        params: &ZwpLinuxBufferParamsV1,
+        request: params::Request,
+        stride: &OnceLock<u32>,
+        dh: &DisplayHandle,
+        init: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            params::Request::Add {
+                plane_idx,
+                offset,
+                stride: bytes,
+                modifier_hi,
+                modifier_lo,
+                ..
+            } => {
+                assert_eq!((plane_idx, offset, modifier_hi, modifier_lo), (0, 0, 0, 0));
+                stride.set(bytes).unwrap();
+            }
+            params::Request::Create {
+                width,
+                height,
+                format,
+                flags,
+            } => {
+                assert_eq!(stride.get().copied(), Some(width as u32 * 4));
+                assert_eq!(flags, WEnum::Value(params::Flags::YInvert));
+                // The fixture only accepts linear XRGB8888 buffers.
+                if format != u32::from_le_bytes(*b"XR24") {
+                    params.failed();
+                    return;
+                }
+                let buffer = client
+                    .create_resource::<WlBuffer, _, State>(dh, 1, ())
+                    .unwrap();
+                state.buffers.insert(
+                    buffer.clone(),
+                    Vec2 {
+                        x: width,
+                        y: height,
+                    },
+                );
+                params.created(&buffer);
+            }
+            params::Request::CreateImmed {
+                buffer_id,
+                width,
+                height,
+                ..
+            } => {
+                let buffer = init.init(buffer_id, ());
+                state.buffers.insert(
+                    buffer,
+                    Vec2 {
+                        x: width,
+                        y: height,
+                    },
+                );
+            }
+            params::Request::Destroy => {}
+            other => panic!("unexpected buffer parameters request {other:?}"),
+        }
+    }
+}
+
 impl Dispatch<WlBuffer, ()> for State {
     fn request(
         state: &mut Self,
@@ -1934,6 +2569,7 @@ impl Dispatch<WlCompositor, ()> for State {
                     SurfaceData {
                         surface,
                         buffer: None,
+                        commits: 0,
                         last_damage: None,
                         role: None,
                         last_enter_serial: None,
@@ -1941,10 +2577,17 @@ impl Dispatch<WlCompositor, ()> for State {
                         viewport: None,
                         moving: false,
                         resizing: None,
+                        minimized: false,
+                        entered: Vec::new(),
+                        input_region: None,
+                        pending_input_region: None,
                     },
                 );
                 state.last_surface_id = Some(SurfaceId(id));
                 state.created_surfaces.push(SurfaceId(id));
+            }
+            proto::wl_compositor::Request::CreateRegion { id } => {
+                data_init.init(id, Arc::new(Mutex::new(RegionState::default())));
             }
             _ => unreachable!(),
         }
@@ -2004,9 +2647,9 @@ impl Dispatch<WlSurface, ()> for State {
                 data.buffer = buffer;
             }
             Frame { callback } => {
-                // XXX: calling done immediately will cause wayland_backend to panic,
-                // report upstream
-                state.callbacks.push(data_init.init(callback, ()));
+                // Delay done until dispatch completes. Sending it here triggers a backend panic.
+                let id = SurfaceId(resource.id().protocol_id());
+                state.callbacks.push((id, data_init.init(callback, ())));
             }
             DamageBuffer {
                 x,
@@ -2021,7 +2664,20 @@ impl Dispatch<WlSurface, ()> for State {
                     height,
                 });
             }
-            Commit => {}
+            Commit => {
+                data.commits += 1;
+                if let Some(region) = data.pending_input_region.take() {
+                    data.input_region = region;
+                }
+                if let Some(pointer) = &mut state.pointer {
+                    if let Some(lock) = &mut pointer.locked {
+                        lock.commit(resource);
+                    }
+                    if let Some(confine) = &mut pointer.confined {
+                        confine.commit(resource);
+                    }
+                }
+            }
             Destroy => {
                 let id = SurfaceId(resource.id().protocol_id());
                 if let Some(kb) = state
@@ -2034,9 +2690,44 @@ impl Dispatch<WlSurface, ()> for State {
                 }
                 state.surfaces.remove(&id);
             }
-            SetInputRegion { .. } => {}
+            SetInputRegion { region } => {
+                data.pending_input_region = Some(RegionState::snapshot(region));
+            }
             SetBufferScale { .. } => {}
             other => todo!("unhandled request {other:?}"),
+        }
+    }
+}
+
+impl Dispatch<WlRegion, Arc<Mutex<RegionState>>> for State {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &WlRegion,
+        request: <WlRegion as Resource>::Request,
+        data: &Arc<Mutex<RegionState>>,
+        _: &DisplayHandle,
+        _: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            proto::wl_region::Request::Add {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                data.lock().unwrap().rects.push((x, y, width, height));
+            }
+            proto::wl_region::Request::Subtract {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                data.lock().unwrap().subtract(x, y, width, height);
+            }
+            proto::wl_region::Request::Destroy => {}
+            _ => {}
         }
     }
 }
@@ -2376,6 +3067,54 @@ impl Dispatch<WpViewport, SurfaceId> for State {
     }
 }
 
+simple_global_dispatch!(WpCursorShapeManagerV1);
+
+impl Dispatch<WpCursorShapeManagerV1, ()> for State {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &WpCursorShapeManagerV1,
+        request: <WpCursorShapeManagerV1 as Resource>::Request,
+        _: &(),
+        _: &DisplayHandle,
+        data_init: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            wp_cursor_shape_manager_v1::Request::GetPointer {
+                cursor_shape_device,
+                ..
+            } => {
+                data_init.init(cursor_shape_device, ());
+            }
+            wp_cursor_shape_manager_v1::Request::Destroy => {}
+            other => todo!("unhandled cursor shape manager request: {other:?}"),
+        }
+    }
+}
+
+impl Dispatch<WpCursorShapeDeviceV1, ()> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &WpCursorShapeDeviceV1,
+        request: <WpCursorShapeDeviceV1 as Resource>::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        match request {
+            wp_cursor_shape_device_v1::Request::SetShape { shape, .. } => {
+                let shape = shape.into_result().expect("invalid cursor shape");
+                if let Some(pointer) = state.pointer.as_mut() {
+                    pointer.cursor = Some(PointerCursorRequest::Shape(shape));
+                }
+            }
+            wp_cursor_shape_device_v1::Request::Destroy => {}
+            other => todo!("unhandled cursor shape device request: {other:?}"),
+        }
+    }
+}
+
 impl Dispatch<WpFractionalScaleManagerV1, ()> for State {
     fn request(
         state: &mut Self,
@@ -2430,24 +3169,57 @@ impl Dispatch<ZwpPointerConstraintsV1, ()> for State {
         data_init: &mut wayland_server::DataInit<'_, Self>,
     ) {
         match request {
+            zwp_pointer_constraints_v1::Request::ConfinePointer {
+                id,
+                surface,
+                pointer,
+                region,
+                ..
+            } => {
+                let state = state.pointer.as_mut().unwrap();
+                assert_eq!(pointer, state.pointer);
+                assert!(state.confined.is_none());
+                state.confined = Some(ConfinedPointer::new(
+                    data_init.init(id, ()),
+                    &surface,
+                    region,
+                ));
+            }
             zwp_pointer_constraints_v1::Request::LockPointer {
                 id,
                 surface,
                 pointer,
-                region: _,
+                region,
                 lifetime: _,
             } => {
                 let pointer_state = state.pointer.as_mut().unwrap();
                 assert_eq!(pointer, pointer_state.pointer);
-                let surface_id = SurfaceId::from(&surface);
-
                 assert!(pointer_state.locked.is_none());
-                data_init.init(id, ());
-                pointer_state.locked = Some(LockedPointer {
-                    surface: surface_id,
-                    cursor_hint: None,
-                });
+                pointer_state.locked =
+                    Some(LockedPointer::new(data_init.init(id, ()), &surface, region));
             }
+            _ => todo!("{request:?}"),
+        }
+    }
+}
+
+impl Dispatch<ZwpConfinedPointerV1, ()> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &ZwpConfinedPointerV1,
+        request: <ZwpConfinedPointerV1 as Resource>::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut wayland_server::DataInit<'_, Self>,
+    ) {
+        let pointer = state.pointer.as_mut().unwrap();
+        match request {
+            zwp_confined_pointer_v1::Request::SetRegion { region } => {
+                pointer.confined.as_mut().unwrap().pending_region =
+                    Some(RegionState::snapshot(region));
+            }
+            zwp_confined_pointer_v1::Request::Destroy => pointer.confined = None,
             _ => todo!("{request:?}"),
         }
     }
@@ -2464,13 +3236,21 @@ impl Dispatch<ZwpLockedPointerV1, ()> for State {
         _: &mut wayland_server::DataInit<'_, Self>,
     ) {
         match request {
+            zwp_locked_pointer_v1::Request::Destroy => {
+                state.pointer.as_mut().unwrap().locked = None
+            }
+            zwp_locked_pointer_v1::Request::SetRegion { region } => {
+                let pointer = state.pointer.as_mut().unwrap();
+                pointer.locked.as_mut().unwrap().pending_region =
+                    Some(RegionState::snapshot(region));
+            }
             zwp_locked_pointer_v1::Request::SetCursorPositionHint {
                 surface_x,
                 surface_y,
             } => {
                 let state = state.pointer.as_mut().unwrap();
                 let lock = state.locked.as_mut().unwrap();
-                lock.cursor_hint = Some(Vec2f {
+                lock.pending_hint = Some(Vec2f {
                     x: surface_x,
                     y: surface_y,
                 });
