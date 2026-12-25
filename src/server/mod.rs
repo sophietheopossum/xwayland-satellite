@@ -1,4 +1,5 @@
 mod clientside;
+pub(crate) mod cursor_shape;
 mod decoration;
 mod dispatch;
 mod event;
@@ -34,6 +35,9 @@ use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1
 use wayland_protocols::xdg::shell::client::xdg_positioner::ConstraintAdjustment;
 use wayland_protocols::{
     wp::{
+        cursor_shape::v1::client::{
+            wp_cursor_shape_device_v1::Shape, wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+        },
         fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
         linux_dmabuf::zv1::{client as c_dmabuf, server as s_dmabuf},
         linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1,
@@ -492,6 +496,10 @@ pub struct InnerServerState<S: X11Selection> {
     updated_outputs: Vec<Entity>,
     new_scale: Option<f64>,
     current_scale: f64,
+    cursor_shape_manager: Option<WpCursorShapeManagerV1>,
+    /// Cursor-shape equivalent of the X cursor currently displayed, from its
+    /// XFixes name. `None` when it has no name or no equivalent.
+    x_cursor_shape: Option<Shape>,
 }
 
 impl<S: X11Selection> ServerState<NoConnection<S>> {
@@ -554,6 +562,13 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             .bind::<ZxdgDecorationManagerV1, _, _>(&qh, 1..=1, ())
             .ok();
 
+        let cursor_shape_manager = global_list
+            .bind::<WpCursorShapeManagerV1, _, _>(&qh, 1..=1, ())
+            .inspect_err(|e| {
+                warn!("Couldn't bind cursor shape manager: {e}. X cursors will be sent as images.")
+            })
+            .ok();
+
         let selection_states = selection::SelectionStates::new(&global_list, &qh);
 
         dh.create_global::<InnerServerState<S>, XwaylandShellV1, _>(1, ());
@@ -601,6 +616,8 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             updated_outputs: Vec::new(),
             new_scale: None,
             current_scale: 1.0,
+            cursor_shape_manager,
+            x_cursor_shape: None,
             decoration_manager,
             world,
         };
@@ -638,6 +655,7 @@ impl<C: XConnection> ServerState<C> {
             .queue
             .dispatch_pending(&mut state.world)
             .expect("Failed dispatching client side Wayland events");
+        state.finish_replaced_cursor_frames();
         self.handle_clientside_events();
     }
 
@@ -740,6 +758,7 @@ impl<C: XConnection> ServerState<C> {
                 debug!("Using new scale {scale}");
                 self.new_scale = Some(scale);
                 self.current_scale = scale;
+                self.rescale_cursors();
             }
         }
 
@@ -829,7 +848,10 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
         let globals = std::mem::take(&mut self.world.removed_globals);
         for global in globals {
-            let (global_struct, global_id) = self.globals_map.remove(&global).unwrap();
+            let Some((global_struct, global_id)) = self.globals_map.remove(&global) else {
+                debug!("ignoring removal of unknown global {global:?}");
+                continue;
+            };
             self.dh.disable_global::<InnerServerState<S>>(global_id);
             if global_struct.interface == <WlOutput>::interface().name {
                 self.remove_output(global);
@@ -956,12 +978,12 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             return;
         };
 
-        if let Some(mut role) = data.get::<&mut SurfaceRole>() {
-            if let SurfaceRole::Toplevel(Some(data)) = &mut *role {
-                data.toplevel.set_title(title.name().to_string());
-                if let Some(d) = &mut data.decoration.satellite {
-                    d.set_title(&self.world, title.name());
-                }
+        if let Some(mut role) = data.get::<&mut SurfaceRole>()
+            && let SurfaceRole::Toplevel(Some(data)) = &mut *role
+        {
+            data.toplevel.set_title(title.name().to_string());
+            if let Some(d) = &mut data.decoration.satellite {
+                d.set_title(&self.world, title.name());
             }
         }
     }
@@ -980,10 +1002,10 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         let mut win = data.get::<&mut WindowData>().unwrap();
 
         let class = win.attrs.class.insert(class);
-        if let Some(role) = data.get::<&SurfaceRole>() {
-            if let SurfaceRole::Toplevel(Some(data)) = &*role {
-                data.toplevel.set_app_id(class.to_string());
-            }
+        if let Some(role) = data.get::<&SurfaceRole>()
+            && let SurfaceRole::Toplevel(Some(data)) = &*role
+        {
+            data.toplevel.set_app_id(class.to_string());
         }
     }
 
@@ -1046,12 +1068,11 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
         if win.attrs.decorations != Some(decorations) {
             debug!("setting {window:?} decorations {decorations:?}");
-            if let Some(role) = data.get::<&SurfaceRole>() {
-                if let SurfaceRole::Toplevel(Some(data)) = &*role {
-                    if let Some(decoration) = &data.decoration.wl {
-                        decoration.set_mode(decorations.into());
-                    }
-                }
+            if let Some(role) = data.get::<&SurfaceRole>()
+                && let SurfaceRole::Toplevel(Some(data)) = &*role
+                && let Some(decoration) = &data.decoration.wl
+            {
+                decoration.set_mode(decorations.into());
             }
             win.attrs.decorations = Some(decorations);
         }
