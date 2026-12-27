@@ -315,6 +315,34 @@ impl Fixture {
         assert_eq!(geometry.height(), (u_height as f32 * scale) as _);
     }
 
+    /// Maps a window and returns the surface that was made for it, once the
+    /// surface has a role. That can take longer than one `wait_and_dispatch`.
+    #[track_caller]
+    fn map_and_get_surface(
+        &mut self,
+        connection: &mut Connection,
+        window: x::Window,
+    ) -> testwl::SurfaceId {
+        let before = self.testwl.created_surfaces().len();
+        connection.map_window(window);
+        let start = Instant::now();
+        loop {
+            self.wait_and_dispatch();
+            let created = self.testwl.created_surfaces()[before..].last().copied();
+            let has_role = |surface: &testwl::SurfaceId| {
+                let data = self.testwl.get_surface_data(*surface);
+                data.is_some_and(|data| data.role.is_some())
+            };
+            if let Some(surface) = created.filter(has_role) {
+                return surface;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "No surface with a role was created for {window:?}"
+            );
+        }
+    }
+
     #[track_caller]
     fn map_as_toplevel(
         &mut self,
@@ -331,12 +359,7 @@ impl Fixture {
         window: x::Window,
         scale: f32,
     ) -> testwl::SurfaceId {
-        connection.map_window(window);
-        self.wait_and_dispatch();
-        let surface = self
-            .testwl
-            .last_created_surface_id()
-            .expect("No surface created");
+        let surface = self.map_and_get_surface(connection, window);
         self.configure_and_verify_new_toplevel_with_scale(connection, window, surface, scale);
         surface
     }
@@ -347,12 +370,7 @@ impl Fixture {
         connection: &mut Connection,
         window: x::Window,
     ) -> testwl::SurfaceId {
-        connection.map_window(window);
-        self.wait_and_dispatch();
-        let surface = self
-            .testwl
-            .last_created_surface_id()
-            .expect("No surface created");
+        let surface = self.map_and_get_surface(connection, window);
         let data = self.testwl.get_surface_data(surface).unwrap();
         assert!(
             matches!(data.role, Some(testwl::SurfaceRole::Popup(_))),
@@ -1401,12 +1419,10 @@ fn client_list() {
             y: 0,
         })
         .unwrap();
-    f.wait_and_dispatch();
-    assert_eq!(client_list(&connection), [first]);
+    f.expect_x11(vec![first], || client_list(&connection));
 
     connection.destroy_window(first);
-    f.wait_and_dispatch();
-    assert!(client_list(&connection).is_empty());
+    f.expect_x11(vec![], || client_list(&connection));
 }
 
 #[test]
@@ -1430,13 +1446,11 @@ fn client_list_stacking() {
         (surface_a, [b, a]),
     ] {
         f.testwl.move_pointer_to(surface, 5.0, 5.0);
-        f.wait_and_dispatch();
-        assert_eq!(stacking(&connection), order);
+        f.expect_x11(order.to_vec(), || stacking(&connection));
     }
 
     connection.destroy_window(a);
-    f.wait_and_dispatch();
-    assert_eq!(stacking(&connection), [b]);
+    f.expect_x11(vec![b], || stacking(&connection));
 }
 
 #[test]
